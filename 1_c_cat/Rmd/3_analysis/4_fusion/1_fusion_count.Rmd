@@ -1,0 +1,238 @@
+---
+title: "Fusion count"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/fusion"
+outdir_pdf <- "result/pdf/analysis/fusion"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+all_cancertypes_fct <- read_tsv("data/cancertype_fct_v2.tsv", col_names = c("cancertype")) %>%
+  pull(cancertype) %>% 
+  intersect(unique(patient_data$cancertype_CCAT))
+
+df_fusion <- read_tsv("result/table/data_preparation/merged/merged_fusion_data_in_majorcancertypes.tsv")
+
+df_fusion %>% 
+  select(Tumor_Sample_Barcode, fusion1, cancertype_CCAT)
+```
+
+```{r prep}
+df_sample_fusion_counts <- df_fusion %>% 
+  group_by(Tumor_Sample_Barcode) %>% 
+  summarize(fusion_count = n()) %>%
+  ungroup()
+
+df_patients_with_fusion_counts <- patient_data %>% 
+  left_join(df_sample_fusion_counts, by = "Tumor_Sample_Barcode") %>% 
+  mutate(fusion_count = if_else(is.na(fusion_count), 0, fusion_count))
+```
+
+```{r smoking calculation}
+df_fusion_count_smoking_results <- tibble(
+  cancertype = all_cancertypes_fct,
+  evermean = NA_real_,
+  nevermean = NA_real_,
+  evermedian = NA_real_,
+  nevermedian = NA_real_,
+  mean_diff = NA_real_,
+  median_diff = NA_real_,
+  glm_pval_EvsN = NA_real_,
+  glm_converged = NA,
+  glm_theta = NA_real_,
+  glm_theta_warn = NA
+)
+
+for (i in seq_along(all_cancertypes_fct)) {
+  mycancertype <- all_cancertypes_fct[i]
+  df_tmp <- df_patients_with_fusion_counts %>% 
+    filter(cancertype_CCAT == mycancertype) %>% 
+    mutate(smoking_group = factor(smoking_group, c("Never", "Ever")))
+  model_tmp <- tryCatch(
+    suppressWarnings(MASS::glm.nb(fusion_count ~ smoking_group + Age + alcohol_group, data = df_tmp)),
+    error = function(e) NULL
+  )
+
+  if (is.null(model_tmp) || !isTRUE(model_tmp$converged)) {
+    df_smk_row <- tibble(term = "smoking_groupEver", p.value = NA_real_)
+    df_fusion_count_smoking_results$glm_converged[i] <- FALSE
+  } else {
+    df_model <- broom::tidy(model_tmp)
+    df_smk_row <- df_model %>% filter(term == "smoking_groupEver")
+    df_fusion_count_smoking_results$glm_converged[i] <- TRUE
+    df_fusion_count_smoking_results$glm_theta[i] <- model_tmp$theta
+    df_fusion_count_smoking_results$glm_theta_warn[i] <- !is.null(model_tmp$th.warn)
+  }
+  df_fusion_count_smoking_results$evermean[i] <- mean(df_tmp %>% filter(smoking_group == "Ever") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_smoking_results$nevermean[i] <- mean(df_tmp %>% filter(smoking_group == "Never") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_smoking_results$evermedian[i] <- median(df_tmp %>% filter(smoking_group == "Ever") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_smoking_results$nevermedian[i] <- median(df_tmp %>% filter(smoking_group == "Never") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_smoking_results$mean_diff[i] <- df_fusion_count_smoking_results$evermean[i] - df_fusion_count_smoking_results$nevermean[i]
+  df_fusion_count_smoking_results$median_diff[i] <- df_fusion_count_smoking_results$evermedian[i] - df_fusion_count_smoking_results$nevermedian[i]
+  df_fusion_count_smoking_results$glm_pval_EvsN[i] <- df_smk_row$p.value
+}
+
+df_fusion_count_smoking_results %>% 
+  mutate(glm_qval_EvsN = p.adjust(glm_pval_EvsN, method = "BH")) %>% 
+  arrange(glm_qval_EvsN) %>%
+  write_tsv(str_glue("{outdir_table}/fusion_count_smokingstatus_glmNB_ageadjusted.tsv"))
+```
+
+```{r smoking status plot}
+smk_label_q <- df_fusion_count_smoking_results %>% 
+  mutate(glm_qval_EvsN = p.adjust(glm_pval_EvsN, method = "BH")) %>% 
+  filter(glm_qval_EvsN < 0.01) %>% 
+  mutate(label = str_glue("{cancertype}, q={signif(glm_qval_EvsN, 2)}")) %>% 
+  pull(label)
+
+df_patients_with_fusion_counts %>%   
+  group_by(cancertype_CCAT) %>%
+  summarise(frac_fusion_gt0 = sum(fusion_count == 0) / n()) %>%
+  arrange(frac_fusion_gt0) %>% 
+  pull(frac_fusion_gt0) 
+p_average_smk <- df_patients_with_fusion_counts %>%
+  group_by(cancertype_CCAT, smoking_group) %>%
+  summarise(mean = mean(fusion_count, na.rm = TRUE),
+            sd = sd(fusion_count, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = all_cancertypes_fct)) %>%
+  mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) %>%
+  ggplot(aes(x = cancertype_CCAT, y = mean, group = smoking_group, fill = smoking_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7)) + 
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) +
+  labs(x = "Tumor type", y = "Average of fusion count", fill = "Smoking Status",
+       caption = str_glue("~Smoking + Alcohol + Age q < 0.01: {str_c(smk_label_q, collapse = ', ')}")) +
+  theme(aspect.ratio = 1 / 5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 10)) +
+  scale_fill_manual(values = Smoking2groups_colors) +
+  coord_cartesian(ylim = c(0, 1)) +
+  scale_y_continuous(expand = c(0, 0))
+p_average_smk
+```
+
+```{r alcohol calculation}
+df_fusion_count_alcohol_results <- tibble(
+  cancertype = all_cancertypes_fct,
+  evermean = NA_real_,
+  nevermean = NA_real_,
+  evermedian = NA_real_,
+  nevermedian = NA_real_,
+  mean_diff = NA_real_,
+  median_diff = NA_real_,
+  glm_pval_EvsN = NA_real_,
+  glm_converged = NA,
+  glm_theta = NA_real_,
+  glm_theta_warn = NA
+)
+
+for (i in seq_along(all_cancertypes_fct)) {
+  mycancertype <- all_cancertypes_fct[i]
+  df_tmp <- df_patients_with_fusion_counts %>% 
+    filter(cancertype_CCAT == mycancertype) %>% 
+    mutate(alcohol_group = factor(alcohol_group, c("FALSE", "TRUE")))
+  model_tmp <- tryCatch(
+    suppressWarnings(MASS::glm.nb(fusion_count ~ smoking_group + Age + alcohol_group, data = df_tmp)),
+    error = function(e) NULL
+  )
+
+  if (is.null(model_tmp) || !isTRUE(model_tmp$converged)) {
+    df_alc_row <- tibble(term = "alcohol_groupTRUE", p.value = NA_real_)
+    df_fusion_count_alcohol_results$glm_converged[i] <- FALSE
+  } else {
+    df_model <- broom::tidy(model_tmp)
+    df_alc_row <- df_model %>% filter(term == "alcohol_groupTRUE")
+    df_fusion_count_alcohol_results$glm_converged[i] <- TRUE
+    df_fusion_count_alcohol_results$glm_theta[i] <- model_tmp$theta
+    df_fusion_count_alcohol_results$glm_theta_warn[i] <- !is.null(model_tmp$th.warn)
+  }
+  df_fusion_count_alcohol_results$evermean[i] <- mean(df_tmp %>% filter(alcohol_group == "TRUE") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_alcohol_results$nevermean[i] <- mean(df_tmp %>% filter(alcohol_group == "FALSE") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_alcohol_results$evermedian[i] <- median(df_tmp %>% filter(alcohol_group == "TRUE") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_alcohol_results$nevermedian[i] <- median(df_tmp %>% filter(alcohol_group == "FALSE") %>% pull(fusion_count), na.rm = TRUE)
+  df_fusion_count_alcohol_results$mean_diff[i] <- df_fusion_count_alcohol_results$evermean[i] - df_fusion_count_alcohol_results$nevermean[i]
+  df_fusion_count_alcohol_results$median_diff[i] <- df_fusion_count_alcohol_results$evermedian[i] - df_fusion_count_alcohol_results$nevermedian[i]
+  df_fusion_count_alcohol_results$glm_pval_EvsN[i] <- df_alc_row$p.value
+}
+
+df_fusion_count_alcohol_results %>% 
+  mutate(glm_qval_EvsN = p.adjust(glm_pval_EvsN, method = "BH")) %>% 
+  arrange(glm_qval_EvsN) %>%
+  write_tsv(str_glue("{outdir_table}/fusion_count_alcoholstatus_glmNB_ageadjusted.tsv"))
+```
+
+```{r alcohol status plot}
+alc_label_q <- df_fusion_count_alcohol_results %>% 
+  mutate(glm_qval_EvsN = p.adjust(glm_pval_EvsN, method = "BH")) %>% 
+  filter(glm_qval_EvsN < 0.01) %>% 
+  mutate(label = str_glue("{cancertype}, q={signif(glm_qval_EvsN, 2)}")) %>% 
+  pull(label)
+
+p_average_alc <- df_patients_with_fusion_counts %>%
+  group_by(cancertype_CCAT, alcohol_group) %>%
+  summarise(mean = mean(fusion_count, na.rm = TRUE),
+            sd = sd(fusion_count, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = all_cancertypes_fct)) %>%
+  mutate(alcohol_group = factor(alcohol_group, levels = c("FALSE", "TRUE"))) %>%
+  ggplot(aes(x = cancertype_CCAT, y = mean, group = alcohol_group, fill = alcohol_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7)) + 
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) +
+  labs(x = "Tumor type", y = "Average of fusion count", fill = "Alcohol Status",
+       caption = str_glue("~Alcohol + Smoking + Age q < 0.01: {str_c(alc_label_q, collapse = ', ')}")) +
+  theme(aspect.ratio = 1 / 5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 10)) +
+  scale_fill_manual(values = Alcohol_colors) +
+  coord_cartesian(ylim = c(0, 1)) +
+  scale_y_continuous(expand = c(0, 0))
+p_average_alc
+```
+
+```{r save}
+pdf(str_glue("{outdir_pdf}/fusion_mean_number_by_smoking_and_alcohol.pdf"), width = 10, height = 10)
+print(p_average_smk / p_average_alc)
+dev.off()
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

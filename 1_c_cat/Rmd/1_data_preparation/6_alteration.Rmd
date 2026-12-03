@@ -1,0 +1,141 @@
+---
+title: "Alteration"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+```
+
+```{r read in merged data, warning=TRUE, message=FALSE}
+merged_data <- read_csv("result/table/data_preparation/merged/merged_patient_data3.csv", na = "", guess_max = 50000)
+merged_data
+```
+
+```{r preparation}
+organ_names <- list.files("../../../ccat_data/ver20251219/",
+                          full.names = FALSE, recursive = FALSE)
+organ_names <- setdiff(organ_names, "md5sum.txt")
+organ_names[1:3]
+```
+
+```{r alteration, warning=TRUE, message=FALSE}
+SNV_list <- list()
+for (organ in organ_names){
+  tmp_SNV_data <- read_csv(paste0("result/table/data_preparation/report/", organ, "/small_scale_variant_data.csv"))
+  SNV_list[[organ]] <- tmp_SNV_data
+}
+SNV_data <- bind_rows(SNV_list) %>% 
+  mutate(Mutation_type = case_when(
+    str_detect(Mutation_context, "fs") & nchar(Ref) < nchar(Alt) ~ "Frame_Shift_Ins",
+    str_detect(Mutation_context, "fs") & nchar(Ref) > nchar(Alt) ~ "Frame_Shift_Del",
+    str_detect(Mutation_context, "ins") & !str_detect(Mutation_context, "fs") & nchar(Ref) < nchar(Alt) ~ "In_Frame_Ins",
+    str_detect(Mutation_context, "del") & !str_detect(Mutation_context, "fs") & nchar(Ref) > nchar(Alt) ~ "In_Frame_Del",
+    str_detect(Mutation_context, "^M1\\?") ~ "Translation_Start_Site",
+    str_detect(Mutation_context, "^\\*\\d+[A-Z]") ~ "Nonstop_Mutation",
+    str_detect(Mutation_context, "^[A-Z]\\d+\\*$") ~ "Nonsense_Mutation",
+    str_detect(Mutation_context, "^c\\.-") ~ "Promoter",
+    str_detect(Mutation_context, "^c\\.-\\d+") |
+      str_detect(Mutation_context, "^c\\.\\d+\\+\\d+") |
+      str_detect(Mutation_context, "^c\\.\\d+-\\d+") ~ "Splice_Site",
+    str_detect(Mutation_context, "^[A-Z]\\d+[A-Z]$") ~ "Missense_Mutation",
+    TRUE ~ "other"
+  ))
+
+CNV_list <- list()
+for (organ in organ_names){
+  tmp_CNV_data <- read_csv(paste0("result/table/data_preparation/report/", organ, "/CNV_data.csv"))
+  CNV_list[[organ]] <- tmp_CNV_data
+}
+CNV_data <- bind_rows(CNV_list)
+
+Rearrangement_list <- list()
+for (organ in organ_names){
+  tmp_Rearrangement_data <- read_csv(paste0("result/table/data_preparation/report/", organ, "/Rearrangement_data.csv"))
+  Rearrangement_list[[organ]] <- tmp_Rearrangement_data
+}
+Rearrangement_data <- bind_rows(Rearrangement_list)
+```
+
+```{r save}
+SNV_data %>% 
+  mutate(MUTKEY = str_c(Chrom, Pos, Ref, Alt, sep = "_")) %>% 
+  write_excel_csv("result/table/data_preparation/merged/merged_SNV_data.csv", na = "")
+SNV_anno <- SNV_data %>% 
+  dplyr::select(Chrom:Alt) %>%
+  filter(
+    !str_detect(Ref, fixed("(ABBREVIATED)")),
+    !str_detect(Alt, fixed("(ABBREVIATED)"))
+  ) %>%
+  mutate(MUTKEY = str_glue("ANNOVARINFO={Chrom}_{Pos}_{Ref}_{Alt}")) %>% 
+  distinct() %>% 
+  transmute(
+    `#CHROM` = Chrom,
+    POS = Pos,
+    ID = ".",
+    REF = Ref,
+    ALT = Alt,
+    QUAL = ".",
+    FILTER = ".",
+    INFO = MUTKEY
+  )
+
+outfile <- "result/table/data_preparation/merged/merged_SNV_annovarinput.vcf"
+
+vcf_header <- c(
+  "##fileformat=VCFv4.2",
+  '##FILTER=<ID=PASS,Description="All filters passed">',
+  '##INFO=<ID=ANNOVARINFO,Number=1,Type=String,Description="Annotation information">',
+  paste0("##contig=<ID=", c(1:22, "X"), ">")
+)
+
+writeLines(vcf_header, outfile)
+SNV_anno %>%
+  write_tsv(outfile, append = TRUE, col_names = TRUE)
+
+CNV_data %>%
+  write_excel_csv("result/table/data_preparation/merged/merged_CNV_data.csv", na = "")
+
+Rearrangement_data %>%
+  write_excel_csv("result/table/data_preparation/merged/merged_Rearrangement_data.csv", na = "")
+```
+
+```{r check mutation}
+SNV_anno %>% 
+  mutate(len_ref = str_length(REF)) %>% 
+  arrange(-len_ref) %>% 
+  filter(len_ref > 50) %>% 
+  arrange(POS)
+
+ord_Gene <- SNV_data %>% 
+  mutate(len_ref = str_length(Ref)) %>%
+  group_by(Gene) %>% 
+  summarise(max_len = max(len_ref, na.rm = TRUE)) %>% 
+  arrange(-max_len) %>% 
+  slice_head(n = 20) %>% 
+  pull(Gene)
+
+SNV_data %>% 
+  mutate(len_ref = str_length(Ref)) %>%
+  mutate(Gene = fct_relevel(Gene, ord_Gene)) %>%
+  filter(Gene %in% ord_Gene) %>%
+  ggplot(aes(Gene, len_ref)) +
+  geom_boxplot() +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = .5)
+  ) +
+  labs(
+    y = "Length of REF",
+    title = "Top 20 genes with long REF (longest len top 20)"
+  )
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

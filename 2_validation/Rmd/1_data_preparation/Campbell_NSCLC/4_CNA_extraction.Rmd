@@ -1,0 +1,72 @@
+---
+title: "CNA alteration case-list extraction (Campbell_NSCLC, from local cBioPortal data_cna.txt)"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+```
+
+```{r helper function}
+ExtractCNACases <- function(cna_file, gene, direction = c("amp", "del")) {
+  direction <- match.arg(direction)
+  target_value <- if (direction == "amp") 2L else -2L
+
+  df_cna <- read_tsv(cna_file, show_col_types = FALSE)
+
+  df_gene <- df_cna %>% filter(Hugo_Symbol == gene)
+  if (nrow(df_gene) == 0) {
+    stop(str_glue("Gene {gene} not found in {cna_file}"))
+  }
+  if (nrow(df_gene) > 1) {
+    warning(str_glue("Gene {gene} has {nrow(df_gene)} rows in {cna_file}; using the first"))
+    df_gene <- df_gene[1, ]
+  }
+
+  df_long <- df_gene %>%
+    select(-Hugo_Symbol, -Entrez_Gene_Id) %>%
+    pivot_longer(everything(), names_to = "Sample ID", values_to = "cna_value")
+
+  df_long %>%
+    filter(cna_value == target_value) %>%
+    mutate(
+      `Patient ID` = if_else(str_detect(`Sample ID`, "^TCGA"),
+                             str_sub(`Sample ID`, 1, 12),
+                             `Sample ID`)
+    ) %>%
+    distinct(`Patient ID`, .keep_all = TRUE) %>%
+    select(`Patient ID`, `Sample ID`)
+}
+```
+
+```{r Campbell_NSCLC CNA extraction}
+outdir_campbell <- "result/table/data_preparation/Campbell_NSCLC"
+dir.create(outdir_campbell, recursive = TRUE, showWarnings = FALSE)
+
+cna_file_campbell <- "ref/cbioportal/nsclc_tcga_broad_2016/data_cna.txt"
+
+campbell_targets <- tribble(
+  ~gene,    ~direction, ~outfile,
+  "SOX2",   "amp",      "SOX2amp_cases.tsv",
+  "STK11",  "del",      "STK11del_cases.tsv",
+  "CDK4",   "amp",      "CDK4amp_cases.tsv",
+  "EGFR",   "amp",      "EGFRamp_cases.tsv",
+  "MDM2",   "amp",      "MDM2amp_cases.tsv"
+)
+
+for (i in seq_len(nrow(campbell_targets))) {
+  df_out <- ExtractCNACases(cna_file_campbell, campbell_targets$gene[i], campbell_targets$direction[i])
+  write_tsv(df_out, file.path(outdir_campbell, campbell_targets$outfile[i]))
+  message(str_glue("Campbell_NSCLC {campbell_targets$gene[i]} {campbell_targets$direction[i]}: {nrow(df_out)} patients"))
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

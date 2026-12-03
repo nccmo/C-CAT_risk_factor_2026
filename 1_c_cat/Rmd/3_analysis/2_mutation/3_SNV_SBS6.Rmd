@@ -1,0 +1,392 @@
+---
+title: "SNV SBS6"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(RColorBrewer)
+library(ggnewscale)
+library(patchwork)
+library(GenomicRanges)
+library(rtracklayer)
+library(MASS)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/mutation"
+outdir_pdf <- "result/pdf/analysis/mutation"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz") %>% 
+  mutate(nucleotide_change = str_glue("{Ref}>{Alt}"))
+```
+
+```{r read data}
+df_SNV <- mutation_data %>%
+  filter(Ref %in% c("A", "C", "G", "T") & 
+           Alt %in% c("A", "C", "G", "T"))
+
+all_cancertypes_fct <- read_tsv("data/cancertype_fct_v2.tsv", col_names = "cancertype") %>%
+  pull(cancertype) %>% 
+  intersect(unique(patient_data$cancertype_CCAT))
+```
+
+```{r bait size}
+exonic_genes <- read_tsv("data/C-CAT_target_genes_exonic.txt") %>% 
+  pull(gene_name)
+gr_mane <- import("ref/MANE.GRCh38.v1.4.ensembl_genomic.gff.gz")
+gr_mane_exon <- gr_mane[gr_mane$type == "exon"]
+gr_mane_exon_target <- gr_mane_exon[gr_mane_exon$gene_name %in% exonic_genes]
+stopifnot(length(setdiff(exonic_genes, unique(gr_mane_exon_target$gene_name))) == 0)
+target_exon_length_mb <- sum(width(reduce(gr_mane_exon_target))) / 1e6
+
+print(target_exon_length_mb)
+```
+
+```{r SNV matrix}
+df_sample_substitution_counts <- df_SNV %>%
+  mutate(SBS6 = case_when(
+    (Ref == "C" & Alt == "A") | (Ref == "G" & Alt == "T") ~ "C>A",
+    (Ref == "C" & Alt == "G") | (Ref == "G" & Alt == "C") ~ "C>G",
+    (Ref == "C" & Alt == "T") | (Ref == "G" & Alt == "A") ~ "C>T",
+    (Ref == "T" & Alt == "A") | (Ref == "A" & Alt == "T") ~ "T>A",
+    (Ref == "T" & Alt == "C") | (Ref == "A" & Alt == "G") ~ "T>C",
+    (Ref == "T" & Alt == "G") | (Ref == "A" & Alt == "C") ~ "T>G"
+  )) %>%
+  count(Tumor_Sample_Barcode, SBS6) %>% 
+  pivot_wider(names_from = SBS6, values_from = n, values_fill = 0) %>% 
+  complete(Tumor_Sample_Barcode = unique(patient_data$Tumor_Sample_Barcode), 
+           fill = list(`C>A` = 0, `C>G` = 0, `C>T` = 0,
+                       `T>A` = 0, `T>C` = 0, `T>G` = 0))
+
+df_patient_substitution_rates <- patient_data %>%
+  left_join(df_sample_substitution_counts, by = "Tumor_Sample_Barcode") %>%
+  mutate(
+    CtoA = `C>A` / target_exon_length_mb,
+    CtoG = `C>G` / target_exon_length_mb,
+    CtoT = `C>T` / target_exon_length_mb,
+    TtoA = `T>A` / target_exon_length_mb,
+    TtoC = `T>C` / target_exon_length_mb,
+    TtoG = `T>G` / target_exon_length_mb
+  )
+
+mat_substitution_rates <- df_patient_substitution_rates %>%
+  dplyr::select(Tumor_Sample_Barcode, CtoA, CtoG, CtoT, TtoA, TtoC, TtoG) %>%
+  column_to_rownames("Tumor_Sample_Barcode") %>%
+  as.matrix() %>% 
+  t()
+
+dim(mat_substitution_rates)
+rownames(mat_substitution_rates) <- c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G")
+stopifnot(!anyNA(mat_substitution_rates))
+mat_substitution_rates[1:5, 1:5]
+```
+
+```{r SBS6 stats}
+SBS6 <- c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G")
+
+MutPatternSummarySBS6 <- function(mycancertype, mymat) {
+    df_tmp <- patient_data %>% 
+        filter(cancertype_CCAT == mycancertype) 
+
+    ever_samples <- df_tmp %>%
+        filter(smoking_group == "Ever") %>%
+        pull(Tumor_Sample_Barcode)
+    never_samples <- df_tmp %>%
+        filter(smoking_group == "Never") %>%
+        pull(Tumor_Sample_Barcode)
+    true_samples <- df_tmp %>%
+        filter(alcohol_group == "TRUE") %>%
+        pull(Tumor_Sample_Barcode) 
+    false_samples <- df_tmp %>%
+        filter(alcohol_group == "FALSE") %>%
+        pull(Tumor_Sample_Barcode)
+
+    mat_ever <- mymat[,intersect(ever_samples, colnames(mymat))]
+    mat_never <- mymat[,intersect(never_samples, colnames(mymat))]
+
+    mat_true <- mymat[,intersect(true_samples, colnames(mymat))]
+    mat_false <- mymat[,intersect(false_samples, colnames(mymat))]
+  
+    df_res <- tibble(
+        SBS6 = SBS6,
+        mean = NA_real_,
+        smoking_evermut = vector("list", length(SBS6)),
+        smoking_nevermut = vector("list", length(SBS6)),
+        smoking_ever_mean = NA_real_,
+        smoking_never_mean = NA_real_,
+        smoking_ever_never_mean_diff = NA_real_,
+        smoking_ever_never_mean_ratio = NA_real_,
+        smoking_glm_pval_EvsN = NA_real_,
+        alcohol_truemut = vector("list", length(SBS6)),
+        alcohol_falsemut = vector("list", length(SBS6)),
+        alcohol_true_mean = NA_real_,
+        alcohol_false_mean = NA_real_,
+        alcohol_true_false_mean_diff = NA_real_,
+        alcohol_true_false_mean_ratio = NA_real_,
+        alcohol_glm_pval_TvsF = NA_real_
+    )
+
+    for (i in seq_along(SBS6)) {
+        SBS6_i <- SBS6[i]
+        mat_ever_i <- mat_ever[SBS6_i, ]
+        mat_never_i <- mat_never[SBS6_i, ]
+
+        df_substitution_model_data <- as.data.frame(c(mat_ever_i, mat_never_i)) %>% 
+          rownames_to_column("Tumor_Sample_Barcode") %>%
+          set_names(c("Tumor_Sample_Barcode", "SNVperMb")) %>%
+          left_join(patient_data %>% 
+            dplyr::select(Tumor_Sample_Barcode, Age, smoking_group, alcohol_group),
+            by = c("Tumor_Sample_Barcode")
+          ) %>% 
+          as_tibble() %>% 
+          mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) 
+
+        df_res$mean[i] <- mean(df_substitution_model_data$SNVperMb, na.rm = TRUE)
+        df_res$smoking_evermut[[i]] <- df_substitution_model_data %>%
+            filter(smoking_group == "Ever") %>%
+            pull(SNVperMb)
+        df_res$smoking_nevermut[[i]] <- df_substitution_model_data %>%
+            filter(smoking_group == "Never") %>%
+            pull(SNVperMb)
+        df_res$smoking_ever_mean[i] <- mean(mat_ever_i, na.rm = TRUE)
+        df_res$smoking_never_mean[i] <- mean(mat_never_i, na.rm = TRUE)
+        df_res$smoking_ever_never_mean_diff[i] <- mean(mat_ever_i, na.rm = TRUE) - mean(mat_never_i, na.rm = TRUE)
+        df_res$smoking_ever_never_mean_ratio[i] <- mean(mat_ever_i, na.rm = TRUE) / mean(mat_never_i, na.rm = TRUE)
+
+        df_res$alcohol_truemut[[i]] <- df_substitution_model_data %>%
+            filter(alcohol_group == "TRUE") %>%
+            pull(SNVperMb)
+        df_res$alcohol_falsemut[[i]] <- df_substitution_model_data %>%
+            filter(alcohol_group == "FALSE") %>%
+            pull(SNVperMb)
+        df_res$alcohol_true_mean[i] <- mean(mat_true[SBS6_i, ], na.rm = TRUE) 
+        df_res$alcohol_false_mean[i] <- mean(mat_false[SBS6_i, ], na.rm = TRUE)
+        df_res$alcohol_true_false_mean_diff[i] <- mean(mat_true[SBS6_i, ], na.rm = TRUE) - mean(mat_false[SBS6_i, ], na.rm = TRUE)
+        df_res$alcohol_true_false_mean_ratio[i] <- mean(mat_true[SBS6_i, ], na.rm = TRUE) / mean(mat_false[SBS6_i, ], na.rm = TRUE)
+
+        model_substitution_smoking_alcohol_age <- glm.nb(SNVperMb ~ smoking_group + alcohol_group + Age, data = df_substitution_model_data)
+        df_substitution_model_coefficients <- tidy(model_substitution_smoking_alcohol_age)
+
+        df_res$smoking_glm_pval_EvsN[i] <- df_substitution_model_coefficients %>%
+            filter(term == "smoking_groupEver") %>%
+            pull(p.value)
+        df_res$alcohol_glm_pval_TvsF[i] <- df_substitution_model_coefficients %>%
+            filter(term == "alcohol_groupTRUE") %>%
+            pull(p.value)
+    }
+    return(df_res)
+}
+
+ls_df_SBS6count_res <- vector("list", length(all_cancertypes_fct))
+names(ls_df_SBS6count_res) <- all_cancertypes_fct
+for (i in seq_along(all_cancertypes_fct)) {
+    my_cancertype <- all_cancertypes_fct[i]
+    ls_df_SBS6count_res[[i]] <- MutPatternSummarySBS6(my_cancertype, mat_substitution_rates) %>% 
+      mutate(cancertype = my_cancertype) %>% 
+      dplyr::select(cancertype, SBS6, everything())
+} 
+
+df_SBS6count <- bind_rows(ls_df_SBS6count_res) %>%
+     mutate(smoking_glm_fdr_EvsN = p.adjust(smoking_glm_pval_EvsN, method = "BH")) %>%
+     mutate(alcohol_glm_fdr_TvsF = p.adjust(alcohol_glm_pval_TvsF, method = "BH"))
+
+df_SBS6count %>% 
+  write_tsv(str_glue("{outdir_table}/SNV_SBS6_stas_by_cancer_type_overview.tsv"))
+```
+
+```{r smoking plots}
+df_SBS6count %>% 
+  filter(smoking_glm_fdr_EvsN < 0.01)
+df_SBS6count %>% 
+  filter(alcohol_glm_fdr_TvsF < 0.01)
+names(df_SBS6count)
+
+df_SBS6count_EvsN_never <- df_SBS6count %>% 
+  dplyr::select(cancertype, SBS6, smoking_nevermut) %>% 
+  unnest(smoking_nevermut) %>% 
+  set_names(c("cancertype", "SBS6", "SNV_count")) %>%
+  mutate(smoking_group = "Never") 
+df_SBS6count_EvsN_ever <- df_SBS6count %>%
+  dplyr::select(cancertype, SBS6, smoking_evermut) %>% 
+  unnest(smoking_evermut) %>% 
+  set_names(c("cancertype", "SBS6", "SNV_count")) %>%
+  mutate(smoking_group = "Ever")
+df_SBS6count_long_smoking <- bind_rows(df_SBS6count_EvsN_never, df_SBS6count_EvsN_ever) %>%
+  mutate(SBS6 = factor(SBS6, levels = c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G"))) %>%
+  mutate(cancertype = factor(cancertype, levels = all_cancertypes_fct))
+
+p_substitution_mean_by_smoking <- df_SBS6count_long_smoking %>%
+  group_by(cancertype, SBS6, smoking_group) %>%
+  summarise(mean = mean(SNV_count, na.rm = TRUE),
+            sd = sd(SNV_count, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype = factor(cancertype, levels = all_cancertypes_fct)) %>%
+  mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) %>% 
+  ggplot(aes(SBS6, mean, group = smoking_group, fill = smoking_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7), width = 0.5) + 
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) +
+    labs(x = "SBS-6", y = "SNVs per Mb", fill = "Smoking status", title = "~Smoking + Alcohol + Age (glm.nb)") +
+    scale_fill_manual(values = Smoking2groups_colors) +
+    scale_y_continuous(expand = c(0, 0)) +
+    coord_cartesian(ylim = c(0, 5)) +
+    facet_wrap(~ cancertype, nrow = 5) +
+    theme(aspect.ratio = 16/14,
+          axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+
+p_substitution_significance_by_smoking <- df_SBS6count %>% 
+  mutate(is_sig = if_else(smoking_glm_fdr_EvsN < 0.01, TRUE, FALSE)) %>%
+  filter(is_sig) %>%
+  complete(cancertype = all_cancertypes_fct, SBS6 = c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G")) %>%
+  mutate(cancertype = factor(cancertype, levels = all_cancertypes_fct)) %>%
+  mutate(SBS6 = factor(SBS6, levels = c("T>G", "T>C", "T>A", "C>T", "C>G", "C>A"))) %>%
+  mutate(log10q = -log10(smoking_glm_fdr_EvsN)) %>%
+  mutate(log10q = if_else(log10q > 20, 20, log10q)) %>%
+  mutate(abs_diff = scales::squish(abs(smoking_ever_never_mean_diff), range = c(0, 1.5))) %>%
+  mutate(direction = if_else(smoking_ever_never_mean_diff > 0, "Higher in Ever", "Lower in Ever")) %>%
+  ggplot(aes(x = cancertype, y = SBS6)) +
+  geom_point(data = ~ dplyr::filter(.x, is.na(direction) | direction == "Higher in Ever"),
+             aes(size = abs_diff, fill = log10q),
+             shape = 21, color = "grey30", stroke = 0.3, na.rm = TRUE) +
+  scale_fill_gradientn(colors = brewer.pal(n = 7, name = "Reds"),
+                       limits = c(2, 20), oob = scales::squish,
+                       name = "-log10(q)\nHigher in Ever") +
+  ggnewscale::new_scale_fill() +
+  geom_point(data = ~ dplyr::filter(.x, direction == "Lower in Ever"),
+             aes(size = abs_diff, fill = log10q),
+             shape = 21, color = "grey30", stroke = 0.3, na.rm = TRUE) +
+  scale_fill_gradientn(colors = brewer.pal(n = 7, name = "Blues"),
+                       limits = c(2, 20), oob = scales::squish,
+                       name = "-log10(q)\nLower in Ever") +
+  scale_x_discrete(drop = FALSE) +
+  scale_y_discrete(drop = FALSE) +
+  scale_size_continuous(range = c(1, 6), breaks = seq(0, 1.5, by = 0.5),
+                        limits = c(0, 1.5)) +
+  theme(aspect.ratio = 1/5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  labs(x = "Tumor type", y = "SBS-6", size = "|Mean diff|\n(SNVs per Mb)",
+       title = "SBS-6 association with smoking status",
+       subtitle  = "~Smoking + Alcohol + Age (glm.nb)",
+       caption = "q < 0.01 in each cancer type are shown")
+
+p_substitution_summary_by_smoking <- wrap_plots(list(p_substitution_mean_by_smoking, p_substitution_significance_by_smoking), ncol = 1)
+
+pdf(str_glue("{outdir_pdf}/SBS6_SNVcount_by_cancer_type_smoking_glm.pdf"), width = 12, height = 15)
+print(p_substitution_summary_by_smoking)
+dev.off()
+
+p_substitution_summary_by_smoking
+```
+
+```{r alcohol plots}
+df_SBS6count_TvsF_false <- df_SBS6count %>% 
+  dplyr::select(cancertype, SBS6, alcohol_falsemut) %>% 
+  unnest(alcohol_falsemut) %>% 
+  set_names(c("cancertype", "SBS6", "SNV_count")) %>%
+  mutate(alcohol_group = "FALSE") 
+df_SBS6count_TvsF_true <- df_SBS6count %>%
+  dplyr::select(cancertype, SBS6, alcohol_truemut) %>% 
+  unnest(alcohol_truemut) %>% 
+  set_names(c("cancertype", "SBS6", "SNV_count")) %>%
+  mutate(alcohol_group = "TRUE")
+df_SBS6count_long_alcohol <- bind_rows(df_SBS6count_TvsF_false, df_SBS6count_TvsF_true) %>%
+  mutate(SBS6 = factor(SBS6, levels = c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G"))) %>%
+  mutate(cancertype = factor(cancertype, levels = all_cancertypes_fct))
+
+p_substitution_mean_by_alcohol <- df_SBS6count_long_alcohol %>%
+  group_by(cancertype, SBS6, alcohol_group) %>%
+  summarise(mean = mean(SNV_count, na.rm = TRUE),
+            sd = sd(SNV_count, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype = factor(cancertype, levels = all_cancertypes_fct)) %>%
+  ggplot(aes(SBS6, mean, group = alcohol_group, fill = alcohol_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7), width = 0.5) + 
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) +
+    labs(x = "SBS-6", y = "SNVs per Mb", fill = "Alcohol status", title = "~Alcohol + Smoking + Age (glm.nb)") +
+    scale_fill_manual(values = Alcohol_colors) +
+    scale_y_continuous(expand = c(0, 0)) +
+    coord_cartesian(ylim = c(0, 5)) +
+    facet_wrap(~ cancertype, nrow = 5) +
+    theme(aspect.ratio = 16/14,
+          axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+
+p_substitution_significance_by_alcohol <- df_SBS6count %>% 
+  mutate(is_sig = if_else(alcohol_glm_fdr_TvsF < 0.01, TRUE, FALSE)) %>%
+  filter(is_sig) %>%
+  complete(cancertype = all_cancertypes_fct, SBS6 = c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G")) %>%
+  mutate(cancertype2 = factor(cancertype, levels = all_cancertypes_fct)) %>%
+  mutate(SBS6 = factor(SBS6, levels = c("T>G", "T>C", "T>A", "C>T", "C>G", "C>A"))) %>%
+  mutate(log10q = -log10(alcohol_glm_fdr_TvsF)) %>%
+  mutate(log10q = if_else(log10q > 20, 20, log10q)) %>%
+  mutate(abs_diff = scales::squish(abs(alcohol_true_false_mean_diff), range = c(0, 1.5))) %>%
+  mutate(direction = if_else(alcohol_true_false_mean_diff > 0, "Higher in drinkers", "Lower in drinkers")) %>%
+  ggplot(aes(x = cancertype2, y = SBS6)) +
+  geom_point(data = ~ dplyr::filter(.x, is.na(direction) | direction == "Higher in drinkers"),
+             aes(size = abs_diff, fill = log10q),
+             shape = 21, color = "grey30", stroke = 0.3, na.rm = TRUE) +
+  scale_fill_gradientn(colors = brewer.pal(n = 7, name = "Reds"),
+                       limits = c(2, 20), oob = scales::squish,
+                       name = "-log10(q)\nHigher in drinkers") +
+  ggnewscale::new_scale_fill() +
+  geom_point(data = ~ dplyr::filter(.x, direction == "Lower in drinkers"),
+             aes(size = abs_diff, fill = log10q),
+             shape = 21, color = "grey30", stroke = 0.3, na.rm = TRUE) +
+  scale_fill_gradientn(colors = brewer.pal(n = 7, name = "Blues"),
+                       limits = c(2, 20), oob = scales::squish,
+                       name = "-log10(q)\nLower in drinkers") +
+  scale_x_discrete(drop = FALSE) +
+  scale_y_discrete(drop = FALSE) +
+  scale_size_continuous(range = c(1, 6), breaks = seq(0, 1.5, by = 0.5),
+                        limits = c(0, 1.5)) +
+  theme(aspect.ratio = 1/5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  labs(x = "Tumor type", y = "SBS-6", size = "|Mean diff|\n(SNVs per Mb)",
+       title = "SBS-6 association with alcohol status",
+       subtitle  = "~Alcohol + Smoking + Age (glm.nb)",
+       caption = "q < 0.01 in each cancer type are shown")  
+
+p_substitution_summary_by_alcohol <- wrap_plots(list(p_substitution_mean_by_alcohol, p_substitution_significance_by_alcohol), ncol = 1)
+
+pdf(str_glue("{outdir_pdf}/SBS6_SNVcount_by_cancer_type_alcohol_glm.pdf"), width = 10, height = 15)
+print(p_substitution_summary_by_alcohol)
+dev.off()
+
+p_substitution_summary_by_alcohol
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

@@ -1,0 +1,408 @@
+---
+title: "GAC molecular classification and alteration fraction"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(ComplexHeatmap)
+library(grid)
+library(patchwork)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/cancertype_specific"
+outdir_pdf <- "result/pdf/analysis/cancertype_specific"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz") %>% 
+  mutate(nucleotide_change = str_glue("{Ref}>{Alt}"))
+
+CNA_data <- read_csv("result/table/data_preparation/merged/merged_CNV_data.csv", na = c("", "NA", ".")) %>%
+  mutate(CNA_type = case_when(
+    Alt == "Amplification" ~ str_glue("{Gene} amp"),
+    Alt == "Deletion" ~ str_glue("{Gene} del")
+  ))
+```
+
+```{r prep}
+df_GAC <- patient_data %>% 
+  filter(cancertype_CCAT == "GAC")
+
+df_CNA <- CNA_data %>%
+  filter(Tumor_Sample_Barcode %in% df_GAC$Tumor_Sample_Barcode)
+
+df_TP53mut <- mutation_data %>% 
+  filter(vep_Hugo_Symbol == "TP53") 
+df_CDH1mut <- mutation_data %>% 
+  filter(vep_Hugo_Symbol == "CDH1")
+df_KRASamp <- CNA_data %>% 
+  filter(CNA_type == "KRAS amp")
+df_CCNE1amp <- CNA_data %>% 
+  filter(CNA_type == "CCNE1 amp")
+
+df_CNAcount <- df_CNA %>%
+  group_by(Tumor_Sample_Barcode) %>%
+  summarise(total_CNA_count = n()) %>% 
+  ungroup() %>% 
+  filter(Tumor_Sample_Barcode %in% df_GAC$Tumor_Sample_Barcode)
+table(df_GAC$MSI_F1, useNA = "ifany")
+
+df_gac_subtype_analysis <- df_GAC %>% 
+  left_join(df_CNAcount, by = "Tumor_Sample_Barcode") %>%
+  mutate(total_CNA_count = if_else(is.na(total_CNA_count), 0L, total_CNA_count)) %>% 
+  mutate(TP53 = if_else(Tumor_Sample_Barcode %in% df_TP53mut$Tumor_Sample_Barcode, "TRUE", "FALSE")) %>%
+  mutate(CDH1 = if_else(Tumor_Sample_Barcode %in% df_CDH1mut$Tumor_Sample_Barcode, "TRUE", "FALSE")) %>% 
+  mutate(KRAS_amp = if_else(Tumor_Sample_Barcode %in% df_KRASamp$Tumor_Sample_Barcode, "TRUE", "FALSE")) %>%
+  mutate(CCNE1_amp = if_else(Tumor_Sample_Barcode %in% df_CCNE1amp$Tumor_Sample_Barcode, "TRUE", "FALSE")) %>%
+  dplyr::select(Tumor_Sample_Barcode, smoking_group, Age, MSI_F1, total_CNA_count, TP53, CDH1, KRAS_amp, CCNE1_amp) %>%
+  mutate(MSI_status = case_when(
+    MSI_F1 == "high" ~ "MSI",
+    MSI_F1 %in% c("stable") ~ "MSS",
+    TRUE ~ "cannot be determined"
+  )) %>% 
+  filter(MSI_status != "cannot be determined") %>% 
+  mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) %>% 
+  mutate(totalCNA_3 = case_when(
+    MSI_status == "MSS" & total_CNA_count >= 3 ~ "CIN-like",
+    MSI_status == "MSS" & total_CNA_count < 3 ~ "GS-like",
+    MSI_status == "MSI" ~ "MSI"
+  ))
+
+nrow(df_GAC) - nrow(df_gac_subtype_analysis)
+
+table(df_gac_subtype_analysis$MSI_status, useNA = "ifany")
+table(df_gac_subtype_analysis$totalCNA_3, useNA = "ifany")
+
+subtype_colors <- c(
+  "MSI" = "#4DBBD5",
+  "GS-like"  = "#00A087",
+  "CIN-like" = "#8E63A9"
+)
+```
+
+```{r CNA count distribution}
+df_gac_subtype_analysis %>% 
+  filter(MSI_status == "MSS") %>%
+  ggplot(aes(x = total_CNA_count)) +
+  geom_histogram(binwidth = 1, color = "black") +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 300), breaks = seq(0, 300, by = 50)) +
+  scale_x_continuous(expand = c(0, 0)) +
+   labs(x = "Total CNA count", y = "Number of samples") +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 14)) +
+  theme(aspect.ratio = 1/3)
+ggsave(str_glue("{outdir_pdf}/CNA_count_distribution_GAC.pdf"), width = 6, height = 4)
+```
+
+```{r subtype fraction}
+df_subtype_fraction_by_smoking <- df_gac_subtype_analysis %>%
+    group_by(smoking_group) %>%
+    count(totalCNA_3) %>%
+    group_by(smoking_group) %>%
+    mutate(frac = n / sum(n))
+  
+mat_CIN_like <- matrix(c(
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Ever", totalCNA_3 == "CIN-like") %>% pull(n),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Ever", totalCNA_3 != "CIN-like") %>% pull(n) %>% sum(),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Never", totalCNA_3 == "CIN-like") %>% pull(n),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Never", totalCNA_3 != "CIN-like") %>% pull(n) %>% sum()
+  ), nrow = 2)
+fisher_test_CIN_like <- fisher.test(mat_CIN_like)
+or_CIN_like <- fisher_test_CIN_like$estimate
+p_CIN_like <- fisher_test_CIN_like$p.value
+
+mat_GS_like <- matrix(c(
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Ever", totalCNA_3 == "GS-like") %>% pull(n),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Ever", totalCNA_3 != "GS-like") %>% pull(n) %>% sum(),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Never", totalCNA_3 == "GS-like") %>% pull(n),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Never", totalCNA_3 != "GS-like") %>% pull(n) %>% sum()
+  ), nrow = 2)
+fisher_test_GS_like <- fisher.test(mat_GS_like)
+or_GS_like <- fisher_test_GS_like$estimate
+p_GS_like <- fisher_test_GS_like$p.value
+
+mat_MSI <- matrix(c(
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Ever", totalCNA_3 == "MSI") %>% pull(n),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Ever", totalCNA_3 != "MSI") %>% pull(n) %>% sum(),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Never", totalCNA_3 == "MSI") %>% pull(n),
+    df_subtype_fraction_by_smoking %>% filter(smoking_group == "Never", totalCNA_3 != "MSI") %>% pull(n) %>% sum()
+  ), nrow = 2)
+fisher_test_MSI <- fisher.test(mat_MSI)
+or_MSI <- fisher_test_MSI$estimate
+p_MSI <- fisher_test_MSI$p.value
+
+base_text_size   <- 16
+tick_text_size   <- 14
+label_text_size  <- 5
+
+subtype_levels <- c("CIN-like", "GS-like", "MSI")
+df_subtype_fraction_by_smoking <- df_subtype_fraction_by_smoking %>%
+  mutate(totalCNA_3 = factor(totalCNA_3, levels = subtype_levels))
+
+df_subtype_group_total <- df_subtype_fraction_by_smoking %>%
+  group_by(smoking_group) %>%
+  summarise(n_total = sum(n), .groups = "drop")
+
+df_subtype_fraction_by_smoking %>% arrange(smoking_group, totalCNA_3) %>% print(n = Inf)
+df_subtype_group_total
+
+p_knit <- df_subtype_fraction_by_smoking %>%
+    ggplot(aes(x = smoking_group, y = frac, fill = totalCNA_3)) +
+    geom_col(position = "stack", width = 0.7) +
+    geom_text(data = . %>% filter(frac >= 0.05),
+              aes(label = sprintf("%.2f", frac)),
+              position = position_stack(vjust = 0.5), size = label_text_size) +
+    geom_text(data = df_subtype_group_total, inherit.aes = FALSE,
+              aes(x = smoking_group, y = 1.03,
+                  label = str_c("(", format(n_total, big.mark = ",", trim = TRUE), ")")),
+              size = label_text_size) +
+    scale_y_continuous(expand = c(0, 0), breaks = seq(0, 1, by = 0.2)) +
+    coord_cartesian(ylim = c(0, 1), clip = "off") +
+    scale_fill_manual(values = subtype_colors, breaks = subtype_levels) +
+    labs(x = "Smoking", y = "Proportion of cases", fill = "Molecular subtype") +
+    ggtitle(
+      str_glue("Cutoff: total CNA count >=/< 3"),
+      subtitle = str_glue("CIN-like vs others: OR = {sprintf('%.2f', or_CIN_like)} (P = {sprintf('%.1e', p_CIN_like)})\nGS-like vs others: OR = {sprintf('%.2f', or_GS_like)} (P = {sprintf('%.1e', p_GS_like)})\nMSI vs others: OR = {sprintf('%.2f', or_MSI)} (P = {sprintf('%.1e', p_MSI)})")
+    ) +
+    theme(axis.title      = element_text(size = base_text_size),
+          axis.text       = element_text(size = tick_text_size),
+          legend.title    = element_text(size = base_text_size),
+          legend.text     = element_text(size = tick_text_size),
+          legend.position = "right",
+          plot.title      = element_text(size = base_text_size),
+          plot.subtitle   = element_text(size = tick_text_size - 2),
+          plot.margin     = margin(t = 20, r = 5, b = 5, l = 5),
+          aspect.ratio    = 1.6)
+
+pdf(str_glue("{outdir_pdf}/subtype_classification_GAC.pdf"), width = 7, height = 7)
+print(p_knit)
+dev.off()
+p_knit
+```
+
+```{r oncoprint}
+mygene_order <- c("TP53", "CDH1", "CCNE1_amp", "KRAS_amp", "VEGFA_amp", "ZNF217_amp")
+
+vegfa_amp_samples <- df_CNA %>%
+  filter(CNA_type == "VEGFA amp") %>%
+  pull(Tumor_Sample_Barcode)
+znf217_amp_samples <- df_CNA %>%
+  filter(CNA_type == "ZNF217 amp") %>%
+  pull(Tumor_Sample_Barcode)
+
+group_levels <- c("Never, CIN-like", "Never, GS-like", "Never, MSI",
+                  "Ever, CIN-like", "Ever, GS-like", "Ever, MSI")
+df_onco <- df_gac_subtype_analysis %>%
+  mutate(
+    VEGFA_amp = Tumor_Sample_Barcode %in% vegfa_amp_samples,
+    ZNF217_amp = Tumor_Sample_Barcode %in% znf217_amp_samples,
+    onco_group = factor(str_glue("{smoking_group}, {totalCNA_3}"),
+                        levels = group_levels)
+  ) %>%
+  arrange(onco_group)
+table(df_onco$onco_group, useNA = "ifany")
+
+mat_oncoprint_alterations <- df_onco %>%
+  column_to_rownames("Tumor_Sample_Barcode") %>%
+  dplyr::select(all_of(mygene_order)) %>%
+  mutate(across(everything(), ~case_when(
+    . %in% c(TRUE, "TRUE") ~ "Altered",
+    TRUE ~ ""
+  ))) %>%
+  as.matrix() %>%
+  t()
+dim(mat_oncoprint_alterations)
+
+top_ha <- HeatmapAnnotation(
+  Smoking = df_onco$smoking_group,
+  Subtype = df_onco$totalCNA_3,
+  col = list(
+    Smoking = Smoking2groups_colors,
+    Subtype = subtype_colors[c("CIN-like", "GS-like", "MSI")]
+  ),
+  annotation_label = c("Smoking", "Molecular\nsubtype"),
+  annotation_name_side = "left",
+  annotation_name_gp = gpar(fontsize = 9),
+  simple_anno_size = unit(5, "mm"),
+  annotation_legend_param = list(
+    Smoking = list(title = "Smoking", at = c("Never", "Ever")),
+    Subtype = list(title = "Molecular subtype", at = c("CIN-like", "GS-like", "MSI"))
+  )
+)
+
+alter_fun <- list(
+  background = function(x, y, w, h) {
+    grid.rect(x, y, w, h,
+              gp = gpar(fill = "#F0F0F0", col = NA))
+  },
+  Altered = function(x, y, w, h) {
+    grid.rect(x, y, w, h,
+              gp = gpar(fill = "#D7301F", col = NA))
+  }
+)
+col_alter <- c("Altered" = "#D7301F")
+
+row_lab <- expression(italic("TP53"), italic("CDH1"),
+                      italic("CCNE1") * " amp", italic("KRAS") * " amp",
+                      italic("VEGFA") * " amp", italic("ZNF217") * " amp")
+
+cell_w <- unit(0.1, "mm")
+cell_h <- unit(4, "mm")
+
+ht_gac_oncoprint <- oncoPrint(
+  mat_oncoprint_alterations,
+  alter_fun = alter_fun,
+  alter_fun_is_vectorized = FALSE,
+  col = col_alter,
+  top_annotation = top_ha,
+  show_column_names = FALSE,
+  show_row_names = TRUE,
+  row_names_side = "left",
+  row_labels = row_lab,
+  show_pct = FALSE,
+  right_annotation = NULL,
+  remove_empty_columns = FALSE,
+  remove_empty_rows = FALSE,
+  column_split = df_onco$onco_group,
+  column_title = NULL,
+  column_gap = unit(0, "mm"),
+  show_heatmap_legend = FALSE,
+  use_raster = TRUE,
+  width  = ncol(mat_oncoprint_alterations) * cell_w,
+  height = nrow(mat_oncoprint_alterations) * cell_h,
+  row_order = mygene_order
+)
+
+lgd_alt <- Legend(title = "Alteration", labels = c("(+)", "(-)"),
+                  legend_gp = gpar(fill = c("#D7301F", "#F0F0F0")))
+
+pdf(str_glue("{outdir_pdf}/oncoPrint_GAC.pdf"), width = 13, height = 3)
+p_knit <- draw(ht_gac_oncoprint, heatmap_legend_side = "right", annotation_legend_side = "right",
+                annotation_legend_list = list(lgd_alt))
+dev.off()
+
+p_knit
+```
+
+```{r alteration fraction}
+df_gac_cin_like_patients <- df_gac_subtype_analysis %>% filter(totalCNA_3 == "CIN-like")
+df_gac_gs_like_patients <- df_gac_subtype_analysis %>% filter(totalCNA_3 == "GS-like")
+df_gac_msi_patients <- df_gac_subtype_analysis %>% filter(totalCNA_3 == "MSI")
+
+fisher_res_TP53_CIN <- fisher.test(table(df_gac_cin_like_patients$smoking_group, df_gac_cin_like_patients$TP53))
+fisher_res_TP53_GS <- fisher.test(table(df_gac_gs_like_patients$smoking_group, df_gac_gs_like_patients$TP53))
+fisher_res_TP53_MSI <- fisher.test(table(df_gac_msi_patients$smoking_group, df_gac_msi_patients$TP53))
+
+fisher_res_CDH1_CIN <- fisher.test(table(df_gac_cin_like_patients$smoking_group, df_gac_cin_like_patients$CDH1))
+fisher_res_CDH1_GS <- fisher.test(table(df_gac_gs_like_patients$smoking_group, df_gac_gs_like_patients$CDH1))
+fisher_res_CDH1_MSI <- fisher.test(table(df_gac_msi_patients$smoking_group, df_gac_msi_patients$CDH1))
+
+fisher_res_KRASamp_CIN <- fisher.test(table(df_gac_cin_like_patients$smoking_group, df_gac_cin_like_patients$KRAS_amp))
+fisher_res_KRASamp_GS <- fisher.test(table(df_gac_gs_like_patients$smoking_group, df_gac_gs_like_patients$KRAS_amp))
+fisher_res_KRASamp_MSI <- fisher.test(table(df_gac_msi_patients$smoking_group, df_gac_msi_patients$KRAS_amp))
+
+fisher_res_CCNE1amp_CIN <- fisher.test(table(df_gac_cin_like_patients$smoking_group, df_gac_cin_like_patients$CCNE1_amp))
+fisher_res_CCNE1amp_GS <- fisher.test(table(df_gac_gs_like_patients$smoking_group, df_gac_gs_like_patients$CCNE1_amp))
+fisher_res_CCNE1amp_MSI <- fisher.test(table(df_gac_msi_patients$smoking_group, df_gac_msi_patients$CCNE1_amp))
+
+PlotAltProportionBySmokingStatus <- function(patient_data, gene_status_col, fisher_res, my_ylimit, mytitle) {
+  ylabel <- if (gene_status_col == "TP53") {
+    "TP53 mutation proportion"
+  } else if (gene_status_col == "CDH1") {
+    "CDH1 mutation proportion"
+  } else if (gene_status_col == "KRAS_amp") {
+    "KRAS amp proportion"
+  } else if (gene_status_col == "CCNE1_amp") {
+    "CCNE1 amp proportion"
+  } else {
+    stop("Invalid gene status column")
+  }
+  patient_data %>% 
+    group_by(smoking_group) %>% 
+    summarize(alt_freq = mean(.data[[gene_status_col]] == "TRUE"),
+              alt_count = sum(.data[[gene_status_col]] == "TRUE"),
+              total_count = n()) %>%
+    ggplot(aes(x = smoking_group, y = alt_freq, fill = smoking_group)) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("{alt_count}/{total_count}")), vjust = -0.5) +
+    scale_fill_manual(values = Smoking2groups_colors) +
+    scale_y_continuous(expand = c(0, 0), limits = c(0, my_ylimit)) +
+    theme(aspect.ratio = 1,
+          legend.position = "none") +
+    labs(x = "Smoking status", y = ylabel,
+         title = mytitle,
+         subtitle = str_glue("P = {signif(fisher_res$p.value, 3)}, OR = {signif(fisher_res$estimate, 3)}"))
+} 
+
+p_knit <- wrap_plots(list(
+  PlotAltProportionBySmokingStatus(df_gac_cin_like_patients, "TP53", fisher_res_TP53_CIN, 1, "CIN-like"),
+  PlotAltProportionBySmokingStatus(df_gac_gs_like_patients, "TP53", fisher_res_TP53_GS, 1, "GS-like"),
+  PlotAltProportionBySmokingStatus(df_gac_msi_patients, "TP53", fisher_res_TP53_MSI, 1, "MSI")
+), nrow = 1) +
+  plot_annotation(title = "TP53 mutation")
+
+pdf(str_glue("{outdir_pdf}/alteration_fraction_GAC_TP53.pdf"), width = 9, height = 4)
+print(p_knit)
+dev.off()
+p_knit
+
+p_knit <- wrap_plots(list(
+  PlotAltProportionBySmokingStatus(df_gac_cin_like_patients, "CDH1", fisher_res_CDH1_CIN, 1, "CIN-like"),
+  PlotAltProportionBySmokingStatus(df_gac_gs_like_patients, "CDH1", fisher_res_CDH1_GS, 1, "GS-like"),
+  PlotAltProportionBySmokingStatus(df_gac_msi_patients, "CDH1", fisher_res_CDH1_MSI, 1, "MSI")
+), nrow = 1) +
+  plot_annotation(title = "CDH1 mutation")
+
+pdf(str_glue("{outdir_pdf}/alteration_fraction_GAC_CDH1.pdf"), width = 9, height = 4)
+print(p_knit)
+dev.off()
+p_knit
+
+p_knit <- wrap_plots(list(
+  PlotAltProportionBySmokingStatus(df_gac_cin_like_patients, "KRAS_amp", fisher_res_KRASamp_CIN, 1, "CIN-like"),
+  PlotAltProportionBySmokingStatus(df_gac_gs_like_patients, "KRAS_amp", fisher_res_KRASamp_GS, 1, "GS-like"),
+  PlotAltProportionBySmokingStatus(df_gac_msi_patients, "KRAS_amp", fisher_res_KRASamp_MSI, 1, "MSI")
+), nrow = 1) +
+  plot_annotation(title = "KRAS amp")
+
+pdf(str_glue("{outdir_pdf}/alteration_fraction_GAC_KRASamp.pdf"), width = 9, height = 4)
+print(p_knit)
+dev.off()
+p_knit
+
+p_knit <- wrap_plots(list(
+  PlotAltProportionBySmokingStatus(df_gac_cin_like_patients, "CCNE1_amp", fisher_res_CCNE1amp_CIN, 1, "CIN-like"),
+  PlotAltProportionBySmokingStatus(df_gac_gs_like_patients, "CCNE1_amp", fisher_res_CCNE1amp_GS, 1, "GS-like"),
+  PlotAltProportionBySmokingStatus(df_gac_msi_patients, "CCNE1_amp", fisher_res_CCNE1amp_MSI, 1, "MSI")
+), nrow = 1) +
+  plot_annotation(title = "CCNE1 amp")
+
+pdf(str_glue("{outdir_pdf}/alteration_fraction_GAC_CCNE1amp.pdf"), width = 9, height = 4)
+print(p_knit)
+dev.off()
+p_knit
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

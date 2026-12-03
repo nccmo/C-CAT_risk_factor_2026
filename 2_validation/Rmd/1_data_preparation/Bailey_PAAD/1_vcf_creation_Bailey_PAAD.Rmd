@@ -1,0 +1,86 @@
+---
+title: "Bailey PAAD Sample Smoking Annotation and SNV Data Preparation"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(rtracklayer)
+library(GenomicRanges)
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/data_preparation/Bailey_PAAD")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in mutation file}
+df_mut <- read_tsv("ref/cbioportal/paad_qcmg_uq_2016/data_mutations.txt") 
+glimpse(df_mut)
+
+df_mut2 <- df_mut %>% 
+  dplyr::rename(Chrom = Chromosome, 
+                Pos = Start_Position,
+                Ref = Reference_Allele,
+                Alt = Tumor_Seq_Allele2) %>% 
+  mutate(t_depth = t_ref_count + t_alt_count) %>% 
+  filter(!Chrom %in% c("Y", "MT"))
+table(df_mut2$Chrom)
+```
+
+```{r GRCh38 conversion}
+gr_mut <- df_mut2 %>% 
+  mutate(start = Pos,
+         end = Pos) %>%
+  dplyr::select(Chrom, start, end, Ref, Alt, Tumor_Sample_Barcode, t_alt_count, t_depth) %>%
+  mutate(Chrom = str_glue("chr{Chrom}")) %>%
+  makeGRangesFromDataFrame(keep.extra.columns = TRUE) 
+chain <- import.chain("ref/liftover/hg19ToHg38.over.chain")
+gr_mut38 <- unlist(liftOver(gr_mut, chain))
+df_mut38 <- as.data.frame(gr_mut38) %>%
+  dplyr::rename(Chrom = seqnames, Pos = start) %>% 
+  mutate(Chrom = str_replace(Chrom, "chr", "")) %>%
+  filter(!Chrom %in% c("Y", "MT")) %>% 
+  as_tibble()
+
+df_mut38 %>% 
+  write_tsv(str_glue("{outdir_table}/Bailey_PAAD_mutation_annot.GRCh38.tsv"))
+
+df_mut_annot <- df_mut38 %>% 
+  dplyr::select(Chrom:Alt) %>% 
+  mutate(MUTKEY = str_glue("ANNOVARINFO={Chrom}_{Pos}_{Ref}_{Alt}")) %>% 
+  distinct %>% 
+  transmute(`#CHROM` = Chrom,
+            POS = Pos,
+            ID = ".",
+            REF = Ref,
+            ALT = Alt,
+            QUAL = ".",
+            FILTER = ".",
+            INFO = MUTKEY)
+
+outfile <- str_glue("{outdir_table}/Bailey_PAAD_mutation_annot_for_annovar.vcf")
+
+vcf_header <- c(
+  "##fileformat=VCFv4.2",
+  '##FILTER=<ID=PASS,Description="All filters passed">',
+  '##INFO=<ID=ANNOVARINFO,Number=1,Type=String,Description="Annotation information">',
+  paste0("##contig=<ID=", c(1:22, "X"), ">")
+)
+
+writeLines(vcf_header, outfile)
+df_mut_annot %>%
+  write_tsv(outfile, append = TRUE, col_names = TRUE)
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

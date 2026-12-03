@@ -1,0 +1,122 @@
+---
+title: "Gencode_prep"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(org.Hs.eg.db)
+library(logging)
+```
+
+```{r expected rows}
+EXPECTED_ROWS <- 18763L
+```
+
+```{r make directory}
+outdir_table <- "result/table/RNAseq/"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r extract protein-coding ENSG from GTF}
+gtf <- rtracklayer::import("ref/gencode/gencode.v19.annotation.gtf.gz")
+
+df_pc_genes <- gtf %>%
+  as.data.frame() %>%
+  filter(type == "gene", gene_type == "protein_coding") %>%
+  mutate(ensembl_gene_id = str_remove(gene_id, "\\.[0-9]+$")) %>%
+  distinct(ensembl_gene_id)
+
+loginfo("protein-coding genes in GTF: %d", nrow(df_pc_genes))
+
+stopifnot(nrow(df_pc_genes) == 20345)
+```
+
+```{r query org.Hs.eg.db}
+loginfo("org.Hs.eg.db version: %s", as.character(utils::packageVersion("org.Hs.eg.db")))
+loginfo("org.Hs.eg.db class  : %s", paste(class(org.Hs.eg.db), collapse = "/"))
+
+db_info <- tryCatch(org.Hs.eg.db::org.Hs.eg_dbInfo(), error = function(e) e)
+if (inherits(db_info, "error")) {
+  logwarn("org.Hs.eg_dbInfo() の取得に失敗: %s", conditionMessage(db_info))
+} else {
+  for (i in seq_len(nrow(db_info))) {
+    loginfo("  %s = %s", db_info$name[i], db_info$value[i])
+  }
+}
+
+map_to_list <- function(keys, column) {
+  res <- suppressMessages(AnnotationDbi::mapIds(
+    org.Hs.eg.db,
+    keys = keys,
+    keytype = "ENSEMBL",
+    column = column,
+    multiVals = "list"
+  ))
+  lapply(res, function(x) unique(as.character(x[!is.na(x) & nzchar(as.character(x))])))
+}
+
+ensg <- df_pc_genes$ensembl_gene_id
+list_symbol <- map_to_list(ensg, "SYMBOL")
+list_entrez <- map_to_list(ensg, "ENTREZID")
+
+df_annot <- tibble(
+  ensembl_gene_id = ensg,
+  symbol_candidates = list_symbol[ensg],
+  entrez_candidates = list_entrez[ensg]
+) %>%
+  mutate(n_symbol = lengths(symbol_candidates),
+         n_entrez = lengths(entrez_candidates))
+
+loginfo("ENSG with >=1 symbol: %d / %d", sum(df_annot$n_symbol >= 1), nrow(df_annot))
+loginfo("ENSG with >=1 entrez: %d / %d", sum(df_annot$n_entrez >= 1), nrow(df_annot))
+loginfo("ENSG mapping to multiple symbols: %d", sum(df_annot$n_symbol > 1))
+loginfo("ENSG mapping to multiple entrez : %d", sum(df_annot$n_entrez > 1))
+```
+
+```{r clean to 1:1:1}
+df_gene_map_pc <- df_annot %>%
+  filter(n_symbol == 1, n_entrez == 1) %>%
+  mutate(hgnc_symbol  = map_chr(symbol_candidates, 1),
+         entrezgene_id = map_chr(entrez_candidates, 1)) %>%
+  dplyr::select(ensembl_gene_id, hgnc_symbol, entrezgene_id) %>%
+  group_by(entrezgene_id) %>%
+  filter(n() == 1) %>%
+  ungroup() %>%
+  group_by(hgnc_symbol) %>%
+  filter(n() == 1) %>%
+  ungroup() %>%
+  arrange(ensembl_gene_id)
+
+loginfo("final 1:1:1 gene map rows: %d", nrow(df_gene_map_pc))
+
+stopifnot(!any(duplicated(df_gene_map_pc$ensembl_gene_id)))
+stopifnot(!any(duplicated(df_gene_map_pc$entrezgene_id)))
+stopifnot(!any(duplicated(df_gene_map_pc$hgnc_symbol)))
+
+loginfo("ST7 (ENSG00000004866) retained: %s",
+        "ENSG00000004866" %in% df_gene_map_pc$ensembl_gene_id)
+
+if (!is.na(EXPECTED_ROWS) && nrow(df_gene_map_pc) != EXPECTED_ROWS) {
+  logwarn(
+    "final row count (%d) does not match EXPECTED_ROWS (%d); org.Hs.eg.db のバージョンが変わった可能性があります。",
+    nrow(df_gene_map_pc), EXPECTED_ROWS
+  )
+}
+```
+
+```{r write output}
+write_tsv(df_gene_map_pc, str_c(outdir_table, "gene_map_ensembl_hgnc_entrez_pc.txt"))
+
+loginfo("wrote %s (%d rows)", str_c(outdir_table, "gene_map_ensembl_hgnc_entrez_pc.txt"), nrow(df_gene_map_pc))
+```
+
+```{r session info}
+sessionInfo()
+```

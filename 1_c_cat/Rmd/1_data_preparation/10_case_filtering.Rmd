@@ -1,0 +1,187 @@
+---
+title: "Case filtering"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(logging)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r directory, message=FALSE, warning=TRUE}
+outdir <- "result/table/data_preparation/filtering"
+dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r read in merged data, warning=TRUE, message=FALSE}
+merged_data <- read_csv("result/table/data_preparation/merged/merged_patient_data6.csv", na = "", guess_max = 50000)
+```
+
+```{r age category}
+AGE_CUTOFF <- 65
+AGE_LABEL_LOW  <- as.character(str_glue("<{AGE_CUTOFF}"))
+AGE_LABEL_HIGH <- as.character(str_glue(">={AGE_CUTOFF}"))
+merged_data <- merged_data %>%
+  mutate(Age_category = factor(
+    if_else(Age < AGE_CUTOFF, AGE_LABEL_LOW, AGE_LABEL_HIGH, missing = NA_character_),
+    levels = c(AGE_LABEL_LOW, AGE_LABEL_HIGH)
+  ))
+```
+
+```{r age filtering}
+print("All samples")
+nrow(merged_data)
+
+print("Cases with age < 20")
+merged_data %>% 
+  filter(Age < 20) %>% 
+  nrow()
+
+merged_data_adult <- merged_data %>%
+  filter(Age >= 20)
+```
+
+```{r QC filtering}
+print("Cases with QC failure")
+merged_data_adult %>% 
+  filter(Analysis_failure != 0 & !is.na(Analysis_failure)) %>%
+  nrow()
+
+merged_data_adult %>% 
+  filter(Analysis_failure != 0 & !is.na(Analysis_failure)) %>%
+  count(Reason_for_analysis_failure_name)
+
+merged_data_adult_QCok <- merged_data_adult %>% 
+  filter(Analysis_failure == 0 | is.na(Analysis_failure)) 
+```
+
+```{r annotation}
+merged_data_adult_QCok %>% 
+  count(Smoking, Smoking_name)
+merged_data_adult_QCok %>% 
+  count(Alcohol, Alcohol_name)
+merged_data_adult_QCok %>% 
+  count(Sex, Sex_name)
+merged_data_adult_QCok %>% 
+  count(PS)
+
+merged_data_adult_QCok2 <- merged_data_adult_QCok %>% 
+  mutate(Sex_name = case_when(
+    Tumor_Sample_Barcode == "7728127350DECEE9B796999345FD2D845B0CD649AA822E47B125F1AC153724AD" ~ "Not entered / unknown",
+    Tumor_Sample_Barcode == "8BA30494BAC3EDB37847A411C599929933E222E60043E2307DD90BE56010538F" ~ "Not entered / unknown",
+    TRUE ~ Sex_name
+  )) %>% 
+  mutate(smoking_group = case_when(
+    Smoking == 0 ~ "Never",
+    Smoking == 1 ~ "Ever",
+    TRUE ~ NA_character_
+  )) %>%
+  mutate(alcohol_group = case_when(
+    Alcohol == 0 ~ "FALSE",
+    Alcohol == 1 ~ "TRUE",
+    TRUE ~ NA_character_
+  )) %>% 
+  mutate(sex_group = case_when(
+    Sex_name == "Man" ~ 1,
+    Sex_name == "Woman" ~ 0,
+    TRUE ~ NA_real_
+  )) %>% 
+  mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) %>%
+  mutate(packyear = Smoking_year * Smoking_per_day / 20) %>%
+  mutate(alcohol_group = factor(alcohol_group, levels = c("FALSE", "TRUE"))) %>% 
+  mutate(PS_group = case_when(
+    PS %in% c(0, 1) ~ "0to1",
+    PS %in% c(2, 3, 4) ~ "2to4",
+    TRUE ~ NA_character_
+  )) %>% 
+  mutate(OS_months = OS_time_from_CGP * 12)
+
+loginfo("Number of cases limited to adults, QC-passed: %s", nrow(merged_data_adult_QCok2))
+```
+
+```{r hypermutator filtering}
+print("Number of hypermutator samples")
+merged_data_adult_QCok2 %>% 
+  filter(hypermutator == TRUE) %>% 
+  nrow()
+merged_data_adult_QCok_nohyper <- merged_data_adult_QCok2 %>% 
+  filter(hypermutator != TRUE | is.na(hypermutator))
+
+loginfo("Number of cases limited to adults, QC-passed, and non-hypermutator: %s", nrow(merged_data_adult_QCok_nohyper))
+
+df_merged_final <- merged_data_adult_QCok_nohyper %>% 
+  filter(smoking_group %in% c("Never", "Ever")) %>%
+  filter(alcohol_group %in% c("FALSE", "TRUE")) 
+loginfo(nrow(df_merged_final))
+```
+
+```{r sample number}
+nrow(df_merged_final)/nrow(merged_data_adult_QCok_nohyper)
+
+print("Number of ever smokers")
+df_merged_final %>% 
+  filter(smoking_group == "Ever") %>% 
+  nrow()
+
+print("Number of samples with prognostic information")
+df_merged_final %>% 
+  filter(PS_group != "NA") %>%
+  filter(!is.na(OS) & OS != "NA") %>%
+  nrow()
+
+df_merged_final %>% 
+  filter(PS_group != "NA") %>% 
+  filter(OS == 1) %>%
+  pull(Cause_of_death_name) %>%
+  table(useNA = "ifany")
+```
+
+```{r cancer type}
+df_merged_annot <- df_merged_final %>% 
+  group_by(OncoTree_CODE_Final_narrow) %>%
+  mutate(num_cases_per_cancertype = n()) %>%
+  ungroup() %>%
+  mutate(major_gt300 = case_when(
+    num_cases_per_cancertype >= 300 & OncoTree_CODE_Final_narrow != "OOVC" & OncoTree_CODE_Final_narrow != "COADREAD" & OncoTree_CODE_Final_narrow != "NSCLC" ~ OncoTree_CODE_Final_narrow,
+    TRUE ~ NA_character_
+  )) %>%
+  mutate(TMB_num = str_extract(TMB, "\\d+") %>% as.numeric()) 
+
+table(df_merged_annot$major_gt300, useNA = "ifany") %>% 
+  sort(decreasing = TRUE)
+```
+
+```{r}
+df_merged_annot %>%
+  filter(!is.na(major_gt300)) %>% 
+  nrow()
+
+df_merged_annot %>%
+  filter(!is.na(major_gt300)) %>%
+  filter(PS_group != "NA") %>%
+  filter(!is.na(OS_months) & !is.na(OS) & OS != "NA") %>% 
+  nrow()
+
+df_merged_annot %>%
+  filter(!is.na(major_gt300)) %>%
+  pull(major_gt300) %>% 
+  unique() %>% 
+  length()
+```
+
+```{r save}
+df_merged_annot %>% 
+  write_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "")
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

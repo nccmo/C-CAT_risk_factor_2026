@@ -1,0 +1,405 @@
+---
+title: "Driver mutation enrichment plot"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+library(DescTools)
+library(ggrepel)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+
+source("R/panel_grid.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/mutation"
+outdir_pdf <- "result/pdf/analysis/mutation"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>%
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz")
+```
+
+```{r read multivariate result}
+df_enrichment_merged <- read_tsv(
+  str_glue("{outdir_table}/driver_mutation_enrichment_multivariate.tsv")
+)
+
+cancertype_order <- c("LUAD", "LUSC", "LNET", "HNSC",  "CUP", "GAC", "SACA",
+                      "PAAD","ESCC", "COAD", "APAD", "SBC", "CESC")
+cancertype_levels <- c(cancertype_order,
+                       sort(setdiff(unique(df_enrichment_merged$cancertype), cancertype_order)))
+```
+
+```{r driver mutation count barplot}
+driver_count_cancertype_order <- read_tsv("data/cancertype_fct_v2.tsv", col_names = "cancertype") %>%
+  pull(cancertype) %>%
+  intersect(unique(patient_data$cancertype_CCAT))
+
+df_driver_mutation_genes <- read_tsv(
+  "result/table/driver_list/driver_mutation_genes_per_cancertype_final.tsv"
+) %>%
+  distinct(cancertype_CCAT, Gene)
+
+driver_mutation_pair_count <- df_driver_mutation_genes %>%
+  filter(cancertype_CCAT %in% driver_count_cancertype_order) %>%
+  nrow()
+
+p_driver_mutation_gene_counts <- df_driver_mutation_genes %>%
+  filter(cancertype_CCAT %in% driver_count_cancertype_order) %>%
+  count(cancertype_CCAT) %>%
+  complete(cancertype_CCAT = driver_count_cancertype_order, fill = list(n = 0)) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = driver_count_cancertype_order)) %>%
+  ggplot(aes(x = cancertype_CCAT, y = n)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Cancer type", y = "Number of driver mutation genes",
+       caption = str_glue("Total pairs: {driver_mutation_pair_count}")) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+        aspect.ratio = 1/6,
+        axis.title.y = element_text(size = 7))
+
+print(p_driver_mutation_gene_counts)
+ggsave(str_glue("{outdir_pdf}/num_driver_mutation_genes_per_cancertype.pdf"),
+       plot = p_driver_mutation_gene_counts, width = 5, height = 5)
+```
+
+```{r plot function}
+MutationStatsSmoking <- function(mycancertype, mygenes) {
+
+  ever_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    pull(Tumor_Sample_Barcode)
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode)
+
+  alt_ever_samples <- mutation_data %>%
+    filter(Tumor_Sample_Barcode %in% ever_samples) %>%
+    filter(Marker %in% mygenes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_never_samples <- mutation_data %>%
+    filter(Tumor_Sample_Barcode %in% never_samples) %>%
+    filter(Marker %in% mygenes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+
+  contingency_table <- matrix(
+    c(alt_ever_samples,  length(ever_samples)  - alt_ever_samples,
+      alt_never_samples, length(never_samples) - alt_never_samples),
+    nrow = 2, byrow = TRUE
+  )
+  colnames(contingency_table) <- c("Altered", "Not altered")
+  rownames(contingency_table) <- c("Ever", "Never")
+  fisher_test <- fisher.test(contingency_table)
+
+  tibble(
+    alteration       = mygenes,
+    cancertype       = mycancertype,
+    n_ever_2group    = length(ever_samples),
+    alt_ever_2group  = alt_ever_samples,
+    n_never_2group   = length(never_samples),
+    alt_never_2group = alt_never_samples,
+    fisher_OR        = unname(fisher_test$estimate),
+    fisher_P         = fisher_test$p.value
+  )
+}
+
+PlotMutationSamples <- function(mycancertype, mygenes, ylim, ybreak) {
+
+  stats <- MutationStatsSmoking(mycancertype, mygenes)
+
+  df_samples <- tibble(
+    smoking = factor(c("Never", "Ever"), levels = c("Never", "Ever")),
+    num_samples = c(stats$n_never_2group, stats$n_ever_2group),
+    alt_samples = c(stats$alt_never_2group, stats$alt_ever_2group)
+  ) %>%
+    mutate(frac = alt_samples/num_samples)
+
+  df_samples %>%
+    ggplot(aes(x = smoking, y = frac, fill = smoking)) +
+    scale_fill_manual(values = Smoking2groups_colors) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("({alt_samples}/{num_samples})")), vjust = -0.5) +
+    scale_y_continuous(limits = c(0, ylim), expand = c(0, 0), breaks = seq(0, ylim, ybreak)) +
+    labs(x = "Smoking status", y = "Fraction of cases with mutation",
+         title = str_glue("Samples with mutation"),
+         subtitle = str_glue(
+           "OR = {sprintf('%.2f', stats$fisher_OR)} (P = {sprintf('%.1e', stats$fisher_P)})"
+         )) +
+    theme(aspect.ratio = 3/2,
+          legend.position = "none",
+          plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10))
+}
+
+MutationStatsPackyear <- function(mycancertype, mygenes) {
+
+  more20_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    filter(packyear >= 20) %>%
+    pull(Tumor_Sample_Barcode)
+  less20_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    filter(packyear < 20) %>%
+    pull(Tumor_Sample_Barcode)
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode)
+
+  alt_more20_samples <- mutation_data %>%
+    filter(Tumor_Sample_Barcode %in% more20_samples) %>%
+    filter(Marker %in% mygenes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_less20_samples <- mutation_data %>%
+    filter(Tumor_Sample_Barcode %in% less20_samples) %>%
+    filter(Marker %in% mygenes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_never_samples <- mutation_data %>%
+    filter(Tumor_Sample_Barcode %in% never_samples) %>%
+    filter(Marker %in% mygenes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+
+  contingency_table <- matrix(
+    c(alt_never_samples,  length(never_samples)  - alt_never_samples,
+      alt_less20_samples, length(less20_samples) - alt_less20_samples,
+      alt_more20_samples, length(more20_samples) - alt_more20_samples),
+    nrow = 3, byrow = TRUE
+  )
+  colnames(contingency_table) <- c("Altered", "Not altered")
+  rownames(contingency_table) <- c("Never", "Less_20", "More_20")
+  res <- CochranArmitageTest(contingency_table)
+
+  tibble(
+    alteration = mygenes,
+    cancertype = mycancertype,
+    n_never    = length(never_samples),
+    alt_never  = alt_never_samples,
+    n_light    = length(less20_samples),
+    alt_light  = alt_less20_samples,
+    n_heavy    = length(more20_samples),
+    alt_heavy  = alt_more20_samples,
+    trend_z    = unname(res$statistic),
+    trend_P    = res$p.value
+  ) %>%
+    mutate(frac_never = alt_never/n_never,
+           frac_light = alt_light/n_light,
+           frac_heavy = alt_heavy/n_heavy)
+}
+
+PlotMutationPackyear <- function(mycancertype, mygenes, ylim, ybreak) {
+
+  stats <- MutationStatsPackyear(mycancertype, mygenes)
+
+  df_samples <- tibble(
+    smoking2 = factor(c("Never", "Light", "Heavy"), levels = c("Never", "Light", "Heavy")),
+    num_samples = c(stats$n_never, stats$n_light, stats$n_heavy),
+    alt_samples = c(stats$alt_never, stats$alt_light, stats$alt_heavy)
+  ) %>%
+    mutate(frac = alt_samples/num_samples)
+
+  df_samples %>%
+    ggplot(aes(x = smoking2, y = frac, fill = smoking2)) +
+    scale_fill_manual(values = Smoking3groups_colors) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("({alt_samples}/{num_samples})")), vjust = -0.5, size = 3) +
+    scale_y_continuous(limits = c(0, ylim), expand = c(0, 0), breaks = seq(0, ylim, ybreak)) +
+    labs(x = "Smoking status", y = "Fraction of cases with mutation",
+         title = str_glue("Samples with mutation"),
+         subtitle = str_glue("P = {sprintf('%.1e', stats$trend_P)}")) +
+    theme(aspect.ratio = 3/2,
+          legend.position = "none",
+          plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10))
+}
+```
+
+```{r up combinations}
+df_up_combinations <- df_enrichment_merged %>%
+  filter(qval_all_smoking_multivar_alcsmkage < 0.05 &
+           OR_smoking_multivar_alcsmkage >= 2^0.5) %>%
+  mutate(is_sig_label = "Ever") %>% 
+  mutate(ever_frac = num_samples_alt_ever / (num_samples_wt_ever + num_samples_alt_ever)) %>% 
+  mutate(cancertype = factor(cancertype, levels = cancertype_levels)) %>%
+  arrange(is_sig_label, cancertype, -ever_frac) %>% 
+  mutate(ylimit = case_when(
+    ever_frac < 0.15 ~ 0.2,
+    ever_frac <= 0.5 ~ 0.5,
+    ever_frac > 0.5  ~ 1
+  ))
+print(df_up_combinations)
+
+df_up_combinations %>% 
+  write_tsv(str_glue("{outdir_table}/significant_up_mutation_combinations.tsv"))
+```
+
+```{r up bar graph}
+ls_p_mutation <- vector("list", nrow(df_up_combinations))
+ls_p_trend <- vector("list", nrow(df_up_combinations))
+for (i in seq_len(nrow(df_up_combinations))) {
+  cancertype_i <- df_up_combinations$cancertype[i]
+  gene_i <- df_up_combinations$Gene[i]
+  ylimit_i <- df_up_combinations$ylimit[i]
+  ls_p_mutation[[i]] <- PlotMutationSamples(cancertype_i, gene_i, ylim = ylimit_i, ybreak = 0.1) +
+    labs(title = str_glue("{cancertype_i}-{gene_i}"))
+  ls_p_trend[[i]] <- PlotMutationPackyear(cancertype_i, gene_i, ylim = ylimit_i, ybreak = 0.1) +
+    labs(title = str_glue("{cancertype_i}-{gene_i}"))
+}
+
+if (length(ls_p_mutation) > 0) {
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_mutation, outdir_pdf, "mutation_fraction_UP_combination.pdf",
+    title = "Samples with mutation",
+    subtitle = "Unadjusted Fisher exact test (OR, P)",
+    max_ncol = 8
+  )
+
+  print(ls_p_mutation)
+
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_trend, outdir_pdf, "mutation_fraction_packyear_UP_combination.pdf",
+    title = "Samples with mutation (Pack-year trend)",
+    subtitle = "Unadjusted Cochran-Armitage trend test (P). Light: Ever, <20 pack-year; Heavy: Ever, >=20 pack-year",
+    max_ncol = 8
+  )
+
+  print(ls_p_trend)
+} else {
+  print("UP (ever-enriched) の組み合わせが 0 件のため、図を作成しませんでした")
+}
+```
+
+```{r down combination}
+df_down_combinations <- df_enrichment_merged %>%
+  filter(qval_all_smoking_multivar_alcsmkage < 0.05 &
+           OR_smoking_multivar_alcsmkage <= 2^-0.5) %>%
+  mutate(is_sig_label = "Never") %>% 
+  mutate(never_frac = num_samples_alt_never / (num_samples_wt_never + num_samples_alt_never)) %>% 
+  mutate(cancertype = factor(cancertype, levels = cancertype_levels)) %>%
+  arrange(is_sig_label, cancertype, -never_frac) %>% 
+  mutate(ylimit = case_when(
+    never_frac < 0.2 ~ 0.2,
+    never_frac <= 0.5 ~ 0.5,
+    never_frac > 0.5  ~ 1
+  ))
+print(df_down_combinations)
+
+df_down_combinations %>%
+  write_tsv(str_glue("{outdir_table}/significant_down_mutation_combinations.tsv"))
+```
+
+```{r down bar graph}
+ls_p_mutation_down <- vector("list", nrow(df_down_combinations))
+ls_p_trend_down <- vector("list", nrow(df_down_combinations))
+for (i in seq_len(nrow(df_down_combinations))) {
+  cancertype_i <- df_down_combinations$cancertype[i]
+  gene_i <- df_down_combinations$Gene[i]
+  ylimit_i <- df_down_combinations$ylimit[i]
+  ls_p_mutation_down[[i]] <-
+    PlotMutationSamples(cancertype_i, gene_i, ylim = ylimit_i, ybreak = 0.1) +
+    labs(title = str_glue("{cancertype_i}-{gene_i}"))
+  ls_p_trend_down[[i]] <-
+    PlotMutationPackyear(cancertype_i, gene_i, ylim = ylimit_i, ybreak = 0.1) +
+    labs(title = str_glue("{cancertype_i}-{gene_i}"))
+}
+
+if (length(ls_p_mutation_down) > 0) {
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_mutation_down, outdir_pdf, "mutation_fraction_DOWN_combination.pdf",
+    title = "Samples with mutation",
+    subtitle = "Unadjusted Fisher exact test (OR, P)"
+  )
+
+  print(ls_p_mutation_down)
+
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_trend_down, outdir_pdf, "mutation_fraction_packyear_DOWN_combination.pdf",
+    title = "Samples with mutation (Pack-year trend)",
+    subtitle = "Unadjusted Cochran-Armitage trend test (P). Light: Ever, <20 pack-year; Heavy: Ever, >=20 pack-year"
+  )
+
+  print(ls_p_trend_down)
+} else {
+  print("DOWN (never-enriched) の組み合わせが 0 件のため、図を作成しませんでした")
+}
+```
+
+```{r figure subtitle stats table}
+df_figure_pairs <- bind_rows(df_up_combinations, df_down_combinations) %>%
+  mutate(cancertype = as.character(cancertype))
+
+if (nrow(df_figure_pairs) > 0) {
+  ls_figure_stats <- vector("list", nrow(df_figure_pairs))
+  for (i in seq_len(nrow(df_figure_pairs))) {
+    gene_i   <- df_figure_pairs$Gene[i]
+    cancer_i <- df_figure_pairs$cancertype[i]
+    ls_figure_stats[[i]] <- bind_cols(
+      MutationStatsPackyear(cancer_i, gene_i),
+      MutationStatsSmoking(cancer_i, gene_i) %>% dplyr::select(-alteration, -cancertype),
+      tibble(
+        enriched_in           = df_figure_pairs$is_sig_label[i],
+        OR_smoking_multivar   = df_figure_pairs$OR_smoking_multivar_alcsmkage[i],
+        qval_smoking_multivar = df_figure_pairs$qval_all_smoking_multivar_alcsmkage[i]
+      )
+    )
+  }
+
+  df_figure_stats <- bind_rows(ls_figure_stats) %>%
+    mutate(trend_P_label   = sprintf("%.1e", trend_P),
+           fisher_OR_label = sprintf("%.2f", fisher_OR),
+           fisher_P_label  = sprintf("%.1e", fisher_P)) %>%
+    dplyr::select(alteration, cancertype, enriched_in,
+                  n_never, alt_never, frac_never,
+                  n_light, alt_light, frac_light,
+                  n_heavy, alt_heavy, frac_heavy,
+                  trend_z, trend_P, trend_P_label,
+                  n_ever_2group, alt_ever_2group, n_never_2group, alt_never_2group,
+                  fisher_OR, fisher_OR_label, fisher_P, fisher_P_label,
+                  OR_smoking_multivar, qval_smoking_multivar)
+
+  df_figure_stats %>%
+    write_tsv(str_glue("{outdir_table}/figure_subtitle_stats_mutation.tsv"))
+
+  print(df_figure_stats)
+} else {
+  print("有意な組み合わせが 0 件のため、figure_subtitle_stats_mutation.tsv は作成しませんでした")
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

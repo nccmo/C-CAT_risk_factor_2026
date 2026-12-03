@@ -1,0 +1,183 @@
+---
+title: "Bailey PAAD Mutation filtering"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(GenomicRanges)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r source}
+source("R/utils.R")
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/data_preparation/Bailey_PAAD")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in mutation data}
+df_mut <- read_tsv(str_glue("{outdir_table}/Bailey_PAAD_mutation_annot.GRCh38.tsv")) %>% 
+    mutate(
+    Patient_Barcode = case_when(
+      str_detect(Tumor_Sample_Barcode, "TCGA") ~ str_sub(Tumor_Sample_Barcode, 1, 12),
+      TRUE ~ Tumor_Sample_Barcode 
+    )
+  )
+
+df_vep <- read_tsv("result/table/data_preparation/Bailey_PAAD/shirokane/Bailey_PAAD_mutation_annot_for_annovar.maf.txt", skip = 1)
+df_annovar <- read_tsv("result/table/data_preparation/Bailey_PAAD/shirokane/Bailey_PAAD_mutation_annot_for_annovar.out.txt.hg38_multianno.txt", guess_max = Inf, na = c(".", "", "NA"))
+```
+
+```{r merge mutation, warning=TRUE, message=FALSE}
+head(df_annovar$Otherinfo11)
+
+df_annovar2 <- df_annovar %>% 
+  mutate(MUTKEY = str_remove(Otherinfo11, "ANNOVARINFO=")) %>%
+  dplyr::select(-starts_with("Otherinfo")) %>% 
+  set_names(str_c("av_", names(.)))
+head(df_annovar2$av_MUTKEY)
+
+df_vep2 <- df_vep %>% 
+  mutate(MUTKEY = str_remove(ANNOVARINFO, "^ANNOVARINFO=")) %>%
+  dplyr::select(-c(AF:gnomADe_SAS_AF)) %>% 
+  set_names(str_c("vep_", names(.)))
+head(df_vep2$vep_MUTKEY)
+stopifnot(!anyNA(df_vep2$vep_MUTKEY), !anyDuplicated(df_vep2$vep_MUTKEY))
+
+df_mut_annot <- df_mut %>% 
+  mutate(MUTKEY = str_c(Chrom, Pos, Ref, Alt, sep = "_")) %>% 
+  inner_join(df_annovar2, by = c("MUTKEY" = "av_MUTKEY")) %>% 
+  inner_join(df_vep2, by = c("MUTKEY" = "vep_MUTKEY"))
+message("join: ", nrow(df_mut_annot), " / ", nrow(df_mut),
+        "  (脱落 ", nrow(df_mut) - nrow(df_mut_annot), ")")
+
+df_mut_annot <- drop_ref_mismatch(
+  df_mut_annot,
+  str_glue("{outdir_table}/shirokane/Bailey_PAAD_mutation_annot_for_annovar.refmismatch.tsv")
+)
+
+is.na(df_mut_annot$av_Chr) %>% sum
+is.na(df_mut_annot$vep_Chromosome) %>% sum
+
+df_mut_annot %>% 
+  filter(!is.na(av_cosmic102))
+```
+
+```{r annotation of COSMIC and MSK hotspots}
+make_cosmic <- function(df, coln){
+  coslist <-  df %>% 
+    pull(coln) %>% 
+    na_if(".") %>% 
+    str_remove("^.*=") %>%
+    str_remove("\\(([^)]*)\\)[^(]*$")
+
+  m <- str_split(coslist, "\\(.*?\\),",  simplify = TRUE)
+  m_int <- matrix(as.integer(m), nrow = nrow(m), ncol = ncol(m))
+  
+  as.integer(rowSums(m_int, na.rm = TRUE))
+}
+
+gr_msk <- rtracklayer::import.bed("../../data/genie/known_somatic_sites_lift38.wochr.bed")
+gr_msk
+
+gr_mut_annot <- GRanges(df_mut_annot$av_Chr,
+                        ranges = IRanges(start = df_mut_annot$av_Start,
+                                         end = df_mut_annot$av_End)
+)
+names(gr_mut_annot) <- df_mut_annot$MUTKEY
+
+ol <- findOverlaps(gr_mut_annot, gr_msk) 
+
+gr_mut_annot$is_msk_hotspot <- FALSE 
+gr_mut_annot[queryHits(ol)]$is_msk_hotspot <- TRUE 
+
+df_mut_annot2 <- df_mut_annot %>% 
+  mutate(cosmic70count = make_cosmic(df_mut_annot, "av_cosmic70"),
+         cosmic102count = make_cosmic(df_mut_annot, "av_cosmic102"),
+         is_msk_hotspot = gr_mut_annot$is_msk_hotspot) %>% 
+  mutate(Merge_Func = if_else(str_detect(av_Func.refGene, "splicing"), av_Func.refGene, av_ExonicFunc.refGene))
+```
+
+```{r SNP filtering prep}
+snp_freq_thres <- 0.0001
+cosmic70thres <- 30
+ 
+df_mut_annot2$av_Func.refGene %>% table(., useNA = "always")
+df_mut_annot2$Merge_Func %>% table(., useNA = "always")
+
+df_mut_annot2 %>%
+  filter(av_Func.refGene %in% c("exonic", "exonic;splicing", "ncRNA_exonic;splicing", "splicing")) %>% 
+  xtabs(~ av_Func.refGene + Merge_Func, data = ., addNA = TRUE)
+
+df_mut_annot2$vep_Variant_Classification %>% table
+df_mut_annot2$vep_Variant_Classification %>% unique() %>% sort
+df_mut_annot2$is_msk_hotspot %>% table(., useNA = "ifany")
+
+df_mut_annot3 <- df_mut_annot2 %>%
+  filter(vep_Variant_Classification %in% c("Frame_Shift_Del",
+                                           "Frame_Shift_Ins",
+                                           "In_Frame_Del",
+                                           "In_Frame_Ins",
+                                           "Missense_Mutation",
+                                           "Nonsense_Mutation",
+                                           "Nonstop_Mutation",
+                                           "Splice_Site",
+                                           "Translation_Start_Site")
+  ) %>%
+  mutate(known_cosmic = cosmic70count >= cosmic70thres,
+         known_msk_hotspot = is_msk_hotspot
+  ) %>% 
+  mutate(
+    filt_esp    =  !is.na(av_esp6500siv2_all) & av_esp6500siv2_all >= snp_freq_thres,
+    filt_1000g  =  !is.na(av_ALL.sites.2014_10) & av_ALL.sites.2014_10 >= snp_freq_thres,
+    filt_gnomad =  !is.na(av_gnomad41_exome_AF_grpmax) & av_gnomad41_exome_AF_grpmax >= snp_freq_thres,
+    filt_tommo  =  !is.na(av_ToMMo61kjpn) & av_ToMMo61kjpn >= snp_freq_thres,
+    filt_gemj   =  !is.na(vep_gemj_AF) & vep_gemj_AF >= snp_freq_thres
+  ) %>% 
+  mutate(
+    pass = known_cosmic | known_msk_hotspot | !(filt_esp | filt_1000g | filt_gnomad | filt_tommo | filt_gemj)
+  )
+```
+
+```{r filtering}
+df_mut_annot_VAF <- df_mut_annot3 %>%
+  mutate(VAF = t_alt_count / t_depth) %>% 
+  filter(is.na(VAF) | VAF >= 0.05) 
+
+df_mut_annot_VAFfilt <- df_mut_annot_VAF %>%
+  filter(pass)
+print(df_mut_annot_VAFfilt)
+```
+
+```{r hypermutator_filtering}
+hypermutator_threshold <- 2500L
+hypercases <- df_mut_annot_VAFfilt %>%
+    count(Tumor_Sample_Barcode, name = "mut_num_filtered") %>%
+    filter(mut_num_filtered >= hypermutator_threshold) %>%
+    pull(Tumor_Sample_Barcode)
+
+df_mut_annot_VAFfilt_nohyper <- df_mut_annot_VAFfilt %>%
+    filter(!Tumor_Sample_Barcode %in% hypercases)
+```
+
+```{r save}
+df_mut_annot_VAFfilt %>% 
+  write_tsv(str_glue("{outdir_table}/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz"))
+
+df_mut_annot_VAFfilt_nohyper %>%
+    write_tsv(str_glue("{outdir_table}/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz"))
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

@@ -1,0 +1,334 @@
+---
+title: "Driver mutation enrichment"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(ggrepel)
+library(writexl)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/mutation"
+outdir_pdf <- "result/pdf/analysis/mutation"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz")
+```
+
+```{r read in driver mutation list}
+all_cancertypes_fct <- read_tsv("data/cancertype_fct_v2.tsv", col_names = "cancertype") %>%
+  pull(cancertype) %>% 
+  intersect(unique(patient_data$cancertype_CCAT))
+print(all_cancertypes_fct)
+
+df_driver_mutation_list <- read_tsv("result/table/driver_list/driver_mutation_genes_per_cancertype_final.tsv")
+print(df_driver_mutation_list)
+
+driver_pair_num <- df_driver_mutation_list %>% 
+  filter(cancertype_CCAT %in% all_cancertypes_fct) %>%
+  nrow()
+print(str_glue("Number of driver mutation gene x cancertype pairs: {driver_pair_num}"))
+```
+
+```{r sample count}
+CountDriverMutationSamples <- function(df_input, mycancertype, mycolname) {
+  df_filt <- df_input %>%
+    filter(cancertype_CCAT == mycancertype) 
+  unexposed_sample_ids <- df_filt %>%
+    filter(!!sym(mycolname) == 0) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique()
+  exposed_sample_ids <- df_filt %>%
+    filter(!!sym(mycolname) == 1) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique()
+  
+  driver_muts <- df_driver_mutation_list %>% 
+    filter(cancertype_CCAT == mycancertype) %>% 
+    pull(Gene)
+  
+  df_mut_agg <- tibble(
+    Gene = driver_muts,
+    num_alt_0 = NA_real_,
+    num_alt_1 = NA_real_,
+    num_wt_0 = NA_real_,
+    num_wt_1 = NA_real_
+  )
+  
+  for (i in seq_along(driver_muts)) {
+    current_driver_gene <- driver_muts[i]
+    altered_unexposed_sample_ids <- mutation_data %>%
+      filter(Tumor_Sample_Barcode %in% unexposed_sample_ids, Marker == current_driver_gene) %>%
+      pull(Tumor_Sample_Barcode) %>%
+      unique()
+    altered_exposed_sample_ids <- mutation_data %>%
+      filter(Tumor_Sample_Barcode %in% exposed_sample_ids, Marker == current_driver_gene) %>%
+      pull(Tumor_Sample_Barcode) %>%
+      unique()
+    
+    unaltered_unexposed_sample_ids <- setdiff(unexposed_sample_ids, altered_unexposed_sample_ids)
+    unaltered_exposed_sample_ids <- setdiff(exposed_sample_ids, altered_exposed_sample_ids)
+
+    df_mut_agg[i, "num_alt_0"] <- length(altered_unexposed_sample_ids)
+    df_mut_agg[i, "num_alt_1"] <- length(altered_exposed_sample_ids)
+    df_mut_agg[i, "num_wt_0"] <- length(unaltered_unexposed_sample_ids)
+    df_mut_agg[i, "num_wt_1"] <- length(unaltered_exposed_sample_ids)
+  }
+  
+  df_mut_agg_res <- df_mut_agg %>% 
+    mutate(
+      cancertype = mycancertype,
+      variable = mycolname
+    )
+  
+  return(df_mut_agg_res)
+}
+
+ls_df_mut_count_smoking <- vector("list", length(all_cancertypes_fct))
+ls_df_mut_count_alcohol <- vector("list", length(all_cancertypes_fct))
+
+for (i in seq_along(all_cancertypes_fct)) {
+  ls_df_mut_count_smoking[[i]] <- CountDriverMutationSamples(patient_data, all_cancertypes_fct[[i]], "Smoking")
+  ls_df_mut_count_alcohol[[i]] <- CountDriverMutationSamples(patient_data, all_cancertypes_fct[[i]], "Alcohol")
+}
+
+RenameColnames <- function(ls_df_input, terms) {
+  
+  df_input <- bind_rows(ls_df_input)
+  
+  new_names <- c(
+    str_glue("num_samples_alt_{terms[2]}"),
+    str_glue("num_samples_wt_{terms[2]}"),
+    str_glue("num_samples_alt_{terms[1]}"),
+    str_glue("num_samples_wt_{terms[1]}")
+  )
+  
+  old_names <- c(
+    "num_alt_1", "num_wt_1",
+    "num_alt_0", "num_wt_0"
+  )
+  
+  df_input2 <- df_input %>% dplyr::rename(!!!setNames(old_names, new_names))
+  
+  df_input_select <- df_input2 %>%
+    dplyr::select(Gene, cancertype, all_of(new_names))
+  
+  return(df_input_select)
+}
+
+df_mut_count_smoking <- RenameColnames(ls_df_mut_count_smoking, c("never", "ever"))
+df_mut_count_alcohol <- RenameColnames(ls_df_mut_count_alcohol, c("non_excessive", "excessive"))
+
+df_mut_samplecount <- df_mut_count_smoking %>%
+  left_join(df_mut_count_alcohol, by = c("Gene", "cancertype"))
+```
+
+```{r multivariate}
+df_combinations <- df_mut_samplecount %>%
+  dplyr::select(Gene, cancertype) 
+  
+ls_logistic_regression_results <- vector("list", nrow(df_combinations))
+for (i in seq_len(nrow(df_combinations))) {
+  gene_i <- df_combinations$Gene[i]
+  cancer_i <- df_combinations$cancertype[i]
+
+  samples_tmp <- patient_data %>%
+    filter(cancertype_CCAT == cancer_i) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique()
+
+  df_mut_tmp <- mutation_data %>%
+    filter(Marker == gene_i) %>%
+    filter(Tumor_Sample_Barcode %in% samples_tmp)
+  
+  df_subset <- patient_data %>%
+    filter(cancertype_CCAT == cancer_i) %>%
+    mutate(Alteration = if_else(Tumor_Sample_Barcode %in% df_mut_tmp$Tumor_Sample_Barcode, 1, 0)) %>% 
+    mutate(
+      Alteration = as.integer(Alteration),
+      smoking_group = factor(smoking_group, c("Never", "Ever")),
+      alcohol_group = factor(alcohol_group, c("FALSE", "TRUE"))
+    )
+
+  get_term_row <- function(df_model, term_label) {
+    row <- df_model %>% filter(term == term_label)
+    if (nrow(row) == 0) {
+      tibble(estimate = NA_real_, p.value = NA_real_)
+    } else {
+      row
+    }
+  }
+
+  model_alteration_smoking_alcohol_age <- glm(Alteration ~ smoking_group + alcohol_group + Age, data = df_subset, family = binomial)
+  df_alteration_model_coefficients <- broom::tidy(model_alteration_smoking_alcohol_age)
+  df_row_smoking <- get_term_row(df_alteration_model_coefficients, "smoking_groupEver")
+  df_row_alcohol <- get_term_row(df_alteration_model_coefficients, "alcohol_groupTRUE")
+
+  ls_logistic_regression_results[[i]] <- tibble(
+    Gene = gene_i,
+    cancertype = cancer_i,
+    OR_smoking_multivar_alcsmkage = exp(df_row_smoking$estimate),
+    pval_smoking_multivar_alcsmkage = df_row_smoking$p.value,
+    OR_alcohol_multivar_alcsmkage = exp(df_row_alcohol$estimate),
+    pval_alcohol_multivar_alcsmkage = df_row_alcohol$p.value
+  )
+}
+
+df_mutation_logistic_results <- bind_rows(ls_logistic_regression_results)
+
+df_mutation_logistic_results_adjusted <- df_mutation_logistic_results %>%
+  mutate(
+    qval_all_smoking_multivar_alcsmkage = p.adjust(pval_smoking_multivar_alcsmkage, method = "BH"),
+    qval_all_alcohol_multivar_alcsmkage = p.adjust(pval_alcohol_multivar_alcsmkage, method = "BH")
+  )
+
+df_enrichment_merged <- df_mut_samplecount %>%
+  left_join(df_mutation_logistic_results_adjusted, by = c("cancertype", "Gene"))
+
+df_enrichment_merged %>% 
+  write_tsv(str_glue("{outdir_table}/driver_mutation_enrichment_multivariate.tsv"))
+
+df_enrichment_merged %>% 
+  write_xlsx(str_glue("{outdir_table}/driver_mutation_enrichment_multivariate.xlsx"))
+```
+
+```{r volcano function}
+CreateCombinationColors <- function(mydf, mycondition) {
+  df_tmp <- mydf %>%
+    mutate(combination = str_glue("{Gene}-{cancertype}")) %>%
+    mutate(is_sig = case_when(
+      !!sym(str_glue("qval_all_{mycondition}")) < 0.05 & !!sym(str_glue("OR_{mycondition}")) >= 2^0.5 ~ "ever",
+      !!sym(str_glue("qval_all_{mycondition}")) < 0.05 & !!sym(str_glue("OR_{mycondition}")) <= 2^-0.5 ~ "never",
+      TRUE ~ "not_sig"
+    )) %>%
+    mutate(combination_color = case_when(
+      is_sig == "ever" ~ cancertype_colors[cancertype],
+      is_sig == "never" ~ cancertype_colors[cancertype],
+      is_sig == "not_sig" ~  "gray"
+    )) %>%
+    dplyr::select(combination, combination_color)
+  
+  combination_color_vec <- df_tmp$combination_color
+  names(combination_color_vec) <- df_tmp$combination
+  
+  return(combination_color_vec)
+}
+```
+
+```{r volcano smoking}
+p_knit <- df_enrichment_merged %>%
+  mutate(combination = str_glue("{Gene}-{cancertype}")) %>%
+  mutate(is_sig_label = case_when(
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage >= 2^0.5 ~ "ever",
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage <= 2^-0.5 ~ "never",
+    TRUE ~ "not_sig"
+  )) %>%
+  mutate(label = case_when(
+    is_sig_label %in% c("ever", "never") ~ combination,
+    is_sig_label == "not_sig" ~ NA_character_
+  )) %>%
+  mutate(log10qval_all_smoking_multivar_alcsmkage = -log10(qval_all_smoking_multivar_alcsmkage)) %>%
+  mutate(log10qval_all_smoking_multivar_alcsmkage = if_else(log10qval_all_smoking_multivar_alcsmkage > 20, 20, log10qval_all_smoking_multivar_alcsmkage)) %>% 
+  mutate(log2OR_smoking_multivar_alcsmkage = log2(OR_smoking_multivar_alcsmkage)) %>%
+  mutate(
+    log2OR_smoking_multivar_alcsmkage = if_else(log2OR_smoking_multivar_alcsmkage > 2, 2, log2OR_smoking_multivar_alcsmkage),
+    log2OR_smoking_multivar_alcsmkage = if_else(log2OR_smoking_multivar_alcsmkage < -2, -2, log2OR_smoking_multivar_alcsmkage)
+  ) %>%
+  ggplot(aes(x = log2OR_smoking_multivar_alcsmkage, y = log10qval_all_smoking_multivar_alcsmkage)) +
+  geom_point(aes(color = combination)) +
+  geom_text_repel(aes(label = label), size = 4, max.overlaps = 20) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "gray") +
+  geom_vline(xintercept = c(-log2(2^0.5), log2(2^0.5)), linetype = "dashed", color = "gray") +
+  scale_x_continuous(limits = c(-2, 2), breaks = seq(-2, 2, 0.5)) +
+  scale_y_continuous(limits = c(0, 20), breaks = c(0, 1, 5, 10, 15, 20), labels = c("0", "1", "5", "10", "15", "20")) +
+  scale_color_manual(values = CreateCombinationColors(df_enrichment_merged, "smoking_multivar_alcsmkage")) +
+  labs(x = "log2(OR)",
+       y = "-log10(q-value)",
+       title = "~Smoking + Alcohol + Age, Smoking Status") +
+       theme(
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 15),
+        axis.text.y = element_text(size = 15),
+        axis.title.x = element_text(size = 15),
+        axis.title.y = element_text(size = 15),
+        aspect.ratio = 1,
+        legend.position = "none"
+      )
+
+pdf(str_glue("{outdir_pdf}/volcano_mutation_multivariate_smoking.pdf"), width = 9, height = 9)
+print(p_knit)
+dev.off()
+
+p_knit
+```
+
+```{r volcano alcohol}
+p_knit <- df_enrichment_merged %>%
+  mutate(combination = str_glue("{Gene}-{cancertype}")) %>%
+  mutate(is_sig_label = case_when(
+    qval_all_alcohol_multivar_alcsmkage < 0.05 & OR_alcohol_multivar_alcsmkage >= 2^0.5 ~ "excessive",
+    qval_all_alcohol_multivar_alcsmkage < 0.05 & OR_alcohol_multivar_alcsmkage <= 2^-0.5 ~ "non_excessive",
+    TRUE ~ "not_sig"
+  )) %>%
+  mutate(label = case_when(
+    is_sig_label %in% c("excessive", "non_excessive") ~ combination,
+    is_sig_label == "not_sig" ~ NA_character_
+  )) %>%
+  mutate(log10qval_all_alcohol_multivar_alcsmkage = -log10(qval_all_alcohol_multivar_alcsmkage)) %>%
+  mutate(log10qval_all_alcohol_multivar_alcsmkage = if_else(log10qval_all_alcohol_multivar_alcsmkage > 20, 20, log10qval_all_alcohol_multivar_alcsmkage)) %>% 
+  mutate(log2OR_alcohol_multivar_alcsmkage = log2(OR_alcohol_multivar_alcsmkage)) %>%
+  mutate(
+    log2OR_alcohol_multivar_alcsmkage = if_else(log2OR_alcohol_multivar_alcsmkage > 2, 2, log2OR_alcohol_multivar_alcsmkage),
+    log2OR_alcohol_multivar_alcsmkage = if_else(log2OR_alcohol_multivar_alcsmkage < -2, -2, log2OR_alcohol_multivar_alcsmkage)
+  ) %>%
+  ggplot(aes(x = log2OR_alcohol_multivar_alcsmkage, y = log10qval_all_alcohol_multivar_alcsmkage)) +
+  geom_point(aes(color = combination)) +
+  geom_text_repel(aes(label = label), size = 4, max.overlaps = 20) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "gray") +
+  geom_vline(xintercept = c(-log2(2^0.5), log2(2^0.5)), linetype = "dashed", color = "gray") +
+  scale_x_continuous(limits = c(-2, 2), breaks = seq(-2, 2, 0.5)) +
+  scale_y_continuous(limits = c(0, 20), breaks = c(0, 1, 5, 10, 15, 20), labels = c("0", "1", "5", "10", "15", "20")) +
+  scale_color_manual(values = CreateCombinationColors(df_enrichment_merged, "alcohol_multivar_alcsmkage")) +
+  labs(x = "log2(OR)",
+       y = "-log10(q-value)",
+       title = "~Smoking + Alcohol + Age, Alcohol Status") +
+       theme(
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 15),
+        axis.text.y = element_text(size = 15),
+        axis.title.x = element_text(size = 15),
+        axis.title.y = element_text(size = 15),
+        aspect.ratio = 1,
+        legend.position = "none"
+      )
+
+pdf(str_glue("{outdir_pdf}/volcano_mutation_multivariate_alcohol.pdf"), width = 9, height = 9)
+print(p_knit)
+dev.off()
+
+p_knit
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

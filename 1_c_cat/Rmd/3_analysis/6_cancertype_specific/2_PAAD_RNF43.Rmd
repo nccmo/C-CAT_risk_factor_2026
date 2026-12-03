@@ -1,0 +1,96 @@
+---
+title: "PAAD: RNF43 mutation"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/cancertype_specific"
+outdir_pdf <- "result/pdf/analysis/cancertype_specific"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>%
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv(
+  "result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz",
+  col_select = c(Tumor_Sample_Barcode, Marker)
+)
+```
+
+```{r RNF43 mutation fraction by cancertype}
+rnf43_cases <- mutation_data %>% 
+  filter(Marker == "RNF43") %>% 
+  pull(Tumor_Sample_Barcode) %>% 
+  unique()
+
+stopifnot(
+  "patient_data の Tumor_Sample_Barcode に重複がある" =
+    !any(duplicated(patient_data$Tumor_Sample_Barcode))
+)
+
+df_rnf43_fraction <- patient_data %>% 
+  mutate(RNF43_status = if_else(Tumor_Sample_Barcode %in% rnf43_cases, "RNF43_mut", "RNF43_wt")) %>% 
+  group_by(cancertype_CCAT) %>% 
+  summarise(n_mut = sum(RNF43_status == "RNF43_mut"),
+            n_wt = sum(RNF43_status == "RNF43_wt"),
+            .groups = "drop") %>% 
+  mutate(n_total = n_mut + n_wt,
+         frac_mut = n_mut / n_total) %>% 
+  arrange(desc(frac_mut))
+
+write_tsv(df_rnf43_fraction, str_glue("{outdir_table}/RNF43_mutation_fraction_by_cancertype.tsv"))
+
+df_rnf43_top10 <- df_rnf43_fraction %>% 
+  slice_head(n = 10)
+
+print(df_rnf43_top10)
+```
+
+```{r plot}
+bar_color_rnf43 <- "#165E83"
+
+stopifnot(
+  "RNF43 変異割合が y 軸上限 0.1 を超えている。scale_y_continuous の limits を見直すこと" =
+    max(df_rnf43_top10$frac_mut) <= 0.1
+)
+
+cancertype_order <- df_rnf43_top10$cancertype_CCAT
+
+p_rnf43_top10 <- df_rnf43_top10 %>% 
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = cancertype_order)) %>% 
+  ggplot(aes(x = cancertype_CCAT, y = frac_mut)) +
+  geom_col(fill = bar_color_rnf43) +
+  scale_y_continuous(limits = c(0, 0.1),
+                     breaks = c(0, 0.05, 0.1),
+                     labels = c("0", "0.05", "0.10"),
+                     expand = c(0, 0)) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+        aspect.ratio = 1) +
+  labs(x = "Tumor type",
+       y = expression(paste("Proportion of ", italic("RNF43"), "-mutated cases")))
+
+ggsave(str_glue("{outdir_pdf}/RNF43_mutation_fraction_top10.pdf"), p_rnf43_top10,
+       width = 6, height = 4)
+
+p_rnf43_top10
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

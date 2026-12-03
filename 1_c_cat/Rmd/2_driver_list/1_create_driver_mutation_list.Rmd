@@ -1,0 +1,128 @@
+---
+title: "Driver mutation list"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/driver_list")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r driver list mutation}
+df_cancertype_correspondence <- read_tsv("data/all_cancertypes_corresponding_v2.tsv")
+all_cancertypes_CCAT <- df_cancertype_correspondence$cancertype_CCAT
+
+df_ccat_bailey_cancertype_map <- df_cancertype_correspondence %>% 
+  separate_rows(BaileyCell2018, sep = ";\\s*") %>% 
+  filter(BaileyCell2018 != "PANCAN") %>% 
+  distinct()
+
+bailey_symbol_updates <- c(
+  "WHSC1" = "NSD2"
+)
+
+df_bailey_driver_genes <- readxl::read_xlsx(
+  "ref/Bailey_Cell_2018/1-s2.0-S009286741830237X-mmc1.xlsx",
+  sheet = "Table S1",
+  range = readxl::cell_limits(c(4, 1), c(NA, 12))
+) %>%
+  filter(Decision == "official") %>%  
+  dplyr::select(Gene, Cancer) %>%
+  filter(!is.na(Gene), !is.na(Cancer)) %>%
+  mutate(Gene = dplyr::coalesce(unname(bailey_symbol_updates[Gene]), Gene)) %>%
+  distinct()
+
+df_cancertype_specific_driver_candidates <- df_bailey_driver_genes %>% 
+  filter(Cancer != "PANCAN") %>% 
+  left_join(df_ccat_bailey_cancertype_map, by = c("Cancer" = "BaileyCell2018")) %>% 
+  filter(!is.na(cancertype_CCAT)) %>% 
+  distinct() %>% 
+  dplyr::select(-Cancer) %>% 
+  mutate(is_in_Bailey = TRUE)
+
+pancan_genes <- df_bailey_driver_genes %>% 
+  filter(Cancer == "PANCAN") %>% 
+  pull(Gene)
+
+df_pancancer_driver_candidates <- expand.grid(
+  Gene = pancan_genes,
+  cancertype_CCAT = all_cancertypes_CCAT
+) %>% 
+  as_tibble() %>% 
+  mutate(is_in_Bailey = TRUE)
+unique(df_pancancer_driver_candidates$cancertype_CCAT)
+
+df_driver_mutation_candidates <- bind_rows(
+  df_cancertype_specific_driver_candidates %>% 
+    dplyr::select(Gene, cancertype_CCAT, is_in_Bailey),
+  df_pancancer_driver_candidates %>% 
+    dplyr::select(Gene, cancertype_CCAT, is_in_Bailey)
+) %>% 
+  distinct()
+print(df_driver_mutation_candidates)
+```
+
+```{r read in data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") 
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz")
+```
+
+```{r save}
+df_sample_cancertype <- patient_data %>% 
+  rename(cancertype_CCAT = major_gt300) %>% 
+  dplyr::select(Tumor_Sample_Barcode, cancertype_CCAT) %>% 
+  distinct()
+
+df_cancertype_sample_counts <- patient_data %>%
+  rename(cancertype_CCAT = major_gt300) %>%
+  count(cancertype_CCAT) %>% 
+  rename(n_cases = n)
+
+df_mutation_gene_frequency <- mutation_data %>%
+  left_join(df_sample_cancertype, by = "Tumor_Sample_Barcode") %>%
+  group_by(Gene, cancertype_CCAT) %>%
+  summarize(n_mut_cases = n_distinct(Tumor_Sample_Barcode)) %>%
+  ungroup() %>% 
+  left_join(df_cancertype_sample_counts, by = "cancertype_CCAT") %>%
+  mutate(frac_mut = n_mut_cases / n_cases)
+
+df_driver_mutation_list <- df_mutation_gene_frequency %>% 
+  left_join(df_driver_mutation_candidates, by = c("Gene" = "Gene", "cancertype_CCAT" = "cancertype_CCAT")) %>% 
+  filter(is_in_Bailey == TRUE) %>% 
+  filter(frac_mut >= 0.05) %>%
+  filter(n_mut_cases >= 100) %>% 
+  filter(!is.na(cancertype_CCAT)) %>%
+  filter(!(cancertype_CCAT == "LUAD" & Gene == "KMT2A"))
+
+df_driver_mutation_list
+
+print("Number of driver mutation gene - cancer type combinations")
+nrow(df_driver_mutation_list)
+print("Number of unique driver mutation genes")
+df_driver_mutation_list$Gene %>% 
+  unique() %>% 
+  length()
+
+df_driver_mutation_list %>%
+  arrange(cancertype_CCAT) %>%
+  write_tsv(str_glue("{outdir_table}/driver_mutation_genes_per_cancertype_final.tsv"))
+
+print("Bailey driver genes never observed in the C-CAT mutation data")
+setdiff(unique(df_driver_mutation_candidates$Gene), unique(mutation_data$Gene)) %>%
+  sort() %>%
+  print()
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

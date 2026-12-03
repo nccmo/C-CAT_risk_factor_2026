@@ -1,0 +1,168 @@
+---
+title: "NCC GAC Sample sheet"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(readxl)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r source}
+source("R/utils.R")
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/data_preparation/NCC_GAC")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in sample data}
+df_patient <- readxl::read_excel("ref/Totoki_NatGenet_2023/41588_2023_1333_MOESM3_ESM.xlsx",
+                                  sheet = "Suppl. Table 1", skip = 2, n_max = 1458) %>% 
+  dplyr::rename(Analysis_location = `Analysis location`,
+                Sample_DNA = `Sample (DNA)`,
+                Sample_RNA = `Sample (RNA)`,
+                AGE = `Age at diagnosis`,
+                Stage_AJCC_UICC_8th = `Stage (AJCC UICC 8th)`,
+                Tumor_location = `Tumor location`,
+                Survival_days = `Survival days`,
+                Drinking_habit = `Drinking habit`,
+                Smoking_habit = `Smoking habit`,
+                TumorSize_cm = `Tumor Size (cm)`) %>% 
+  filter(!is.na(Sample_DNA) & Sample_DNA != "") %>% 
+  dplyr::rename(Tumor_Sample_Barcode = Sample_DNA,
+                SEX = Gender) %>% 
+  mutate(Patient_Barcode = Tumor_Sample_Barcode) %>% 
+  filter(Analysis_location == "NCC") %>% 
+  mutate(smoking_status_2groups = case_when(
+    Smoking_habit == "Smoker" ~ "Ever",
+    Smoking_habit == "Non-smoker" ~ "Never",
+    TRUE ~ NA_character_
+  )) %>% 
+  mutate(drinking_status_2groups = case_when(
+    Drinking_habit == "Drinker" ~ "Ever",
+    Drinking_habit == "Non-drinker" ~ "Never",
+    TRUE ~ NA_character_
+  )) %>% 
+  filter(AGE >= 20)
+df_patient
+```
+
+```{r check}
+df_patient %>% 
+  count(Patient_Barcode) %>% 
+  filter(n >= 2)
+```
+
+```{r mut}
+original_df_mut_hyper <- read_tsv("../../data/NCC_GAC/NCC_STAD_tables/fix_non-silent_190212/NCC_hyper_non-silent.txt")
+original_df_mut_nonhyper <- read_tsv("../../data/NCC_GAC/NCC_STAD_tables/fix_non-silent_190212/NCC_non-hyper_non-silent.txt")
+original_df_mut <- bind_rows(original_df_mut_hyper, original_df_mut_nonhyper) %>% 
+  dplyr::rename(Tumor_Sample_Barcode = Sample)
+
+df_mut_num <- original_df_mut %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  dplyr::rename(original_mut_num = n)
+```
+
+```{r left join}
+df_samplesheet <- df_patient %>% 
+  left_join(df_mut_num, by = "Tumor_Sample_Barcode")
+
+df_mut_num %>% 
+  filter(!Tumor_Sample_Barcode %in% df_patient$Tumor_Sample_Barcode)
+```
+
+```{r read in mutation data}
+df_mut <- read_tsv(str_glue("{outdir_table}/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz")) %>% 
+  mutate(Patient_Barcode = Tumor_Sample_Barcode)
+df_mut
+
+df_mut %>% 
+  count(vep_Variant_Classification)
+```
+
+```{r add mutation number per sample}
+df_mut %>% 
+  filter(!Tumor_Sample_Barcode %in% df_samplesheet$Tumor_Sample_Barcode) %>% 
+  count(Tumor_Sample_Barcode)
+
+df_mut_num2 <- df_mut %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  dplyr::rename(mut_num_filtered = n)
+
+df_samplesheet2 <- df_samplesheet %>% 
+  left_join(df_mut_num2) %>%
+  mutate(mut_num_filtered = replace_na(mut_num_filtered, 0))
+```
+
+```{r TP53 mutation status}
+tp53mut <- df_mut %>% 
+  filter(vep_Hugo_Symbol == "TP53") %>% 
+  pull(Tumor_Sample_Barcode)
+
+df_samplesheet3 <- df_samplesheet2 %>% 
+  mutate(TP53_mut = if_else(Tumor_Sample_Barcode %in% tp53mut, TRUE, FALSE))
+```
+
+```{r save}
+df_samplesheet4 <- df_samplesheet3 %>% 
+  mutate(WES_avail = TRUE) %>%
+  mutate(hypermutator = if_else(mut_num_filtered >= 2500, TRUE, FALSE))
+
+df_samplesheet4 %>% 
+  write_tsv(str_glue("{outdir_table}/NCC_GAC_samplesheet_full.txt"))
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, hypermutator,
+         smoking_status_2groups, drinking_status_2groups, TP53_mut) %>% 
+  write_tsv(str_glue("{outdir_table}/NCC_GAC_samplesheet_selected.txt"))
+```
+
+```{r case number}
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, hypermutator,
+         smoking_status_2groups, drinking_status_2groups, TP53_mut) %>% 
+  filter(WES_avail == TRUE) %>% 
+  filter(hypermutator == FALSE) %>% 
+  count(smoking_status_2groups)
+
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, hypermutator,
+         smoking_status_2groups, drinking_status_2groups, TP53_mut) %>% 
+  filter(WES_avail == TRUE) %>% 
+  filter(hypermutator == FALSE) %>%
+  count(smoking_status_2groups, TP53_mut)
+
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, hypermutator,
+         smoking_status_2groups, drinking_status_2groups, TP53_mut) %>% 
+  filter(WES_avail == FALSE)
+```
+
+```{r save_filtered_patient_data}
+df_samplesheet4 %>%
+    filter(WES_avail == TRUE, hypermutator == FALSE,
+           smoking_status_2groups %in% c("Never", "Ever")) %>%
+    write_csv(str_glue("{outdir_table}/merged_patient_data_after_filterings.csv"), na = "NA")
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

@@ -1,0 +1,227 @@
+---
+title: "Indel count"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+library(GenomicRanges)
+library(rtracklayer)
+library(MASS)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/mutation"
+outdir_pdf <- "result/pdf/analysis/mutation"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz") %>% 
+  mutate(nucleotide_change = str_glue("{Ref}>{Alt}"))
+```
+
+```{r read data}
+all_cancertypes_fct <- read_tsv("data/cancertype_fct_v2.tsv", col_names = "cancertype") %>%
+  pull(cancertype) %>% 
+  intersect(unique(patient_data$cancertype_CCAT))
+print("Number of cancer types")
+length(all_cancertypes_fct)
+
+df_indel <- mutation_data %>% 
+  filter(Tumor_Sample_Barcode %in% patient_data$Tumor_Sample_Barcode) %>% 
+  filter(nchar(Ref) != nchar(Alt))
+```
+
+```{r bait size}
+exonic_genes <- read_tsv("data/C-CAT_target_genes_exonic.txt") %>% 
+  pull(gene_name)
+gr_mane <- import("ref/MANE.GRCh38.v1.4.ensembl_genomic.gff.gz")
+gr_mane_exon <- gr_mane[gr_mane$type == "exon"]
+gr_mane_exon_target <- gr_mane_exon[gr_mane_exon$gene_name %in% exonic_genes]
+stopifnot(length(setdiff(exonic_genes, unique(gr_mane_exon_target$gene_name))) == 0)
+target_exon_length_mb <- sum(width(reduce(gr_mane_exon_target))) / 1e6
+
+print(target_exon_length_mb)
+```
+
+```{r indel matrix}
+allsamples <- patient_data$Tumor_Sample_Barcode %>% unique()
+
+df_indel_summary <- df_indel %>%
+  group_by(Tumor_Sample_Barcode) %>%
+  summarize(indelcount = n()) %>%
+  ungroup() %>% 
+  complete(Tumor_Sample_Barcode = allsamples, fill = list(indelcount = 0)) 
+
+df_indel_count_test_results <- tibble(
+    cancertype = all_cancertypes_fct,
+    mean = NA_real_,
+    smoking_evermut = vector("list", length(all_cancertypes_fct)),
+    smoking_nevermut = vector("list", length(all_cancertypes_fct)),
+    smoking_ever_mean = NA_real_,
+    smoking_never_mean = NA_real_,
+    smoking_ever_never_mean_diff = NA_real_,
+    smoking_ever_never_mean_ratio = NA_real_,
+    smoking_glm_pval_EvsN = NA_real_,
+    alcohol_truemut = vector("list", length(all_cancertypes_fct)),
+    alcohol_falsemut = vector("list", length(all_cancertypes_fct)),
+    alcohol_true_mean = NA_real_,
+    alcohol_false_mean = NA_real_,
+    alcohol_true_false_mean_diff = NA_real_,
+    alcohol_true_false_mean_ratio = NA_real_,
+    alcohol_glm_pval_TvsF = NA_real_
+)
+
+for (i in seq_along(all_cancertypes_fct)) {
+  mycancertype <- all_cancertypes_fct[i]
+  df_tmp <- patient_data %>%
+    filter(cancertype_CCAT == mycancertype) %>% 
+    left_join(df_indel_summary, by = "Tumor_Sample_Barcode") %>% 
+      mutate(Indel_per_mb = indelcount / target_exon_length_mb) %>% 
+    mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever")))
+
+  indel_per_mb_ever <- df_tmp$Indel_per_mb[df_tmp$smoking_group == "Ever"]
+  indel_per_mb_never <- df_tmp$Indel_per_mb[df_tmp$smoking_group == "Never"]
+  df_indel_count_test_results$mean[i] <- mean(df_tmp$Indel_per_mb, na.rm = TRUE)
+  df_indel_count_test_results$smoking_evermut[[i]] <- indel_per_mb_ever
+  df_indel_count_test_results$smoking_nevermut[[i]] <- indel_per_mb_never
+  df_indel_count_test_results$smoking_ever_mean[i] <- mean(indel_per_mb_ever, na.rm = TRUE)
+  df_indel_count_test_results$smoking_never_mean[i] <- mean(indel_per_mb_never, na.rm = TRUE)
+  df_indel_count_test_results$smoking_ever_never_mean_diff[i] <- mean(indel_per_mb_ever, na.rm = TRUE) - mean(indel_per_mb_never, na.rm = TRUE)
+  df_indel_count_test_results$smoking_ever_never_mean_ratio[i] <- mean(indel_per_mb_ever, na.rm = TRUE) / mean(indel_per_mb_never, na.rm = TRUE)
+
+  indel_per_mb_excessive_alcohol <- df_tmp$Indel_per_mb[df_tmp$alcohol_group == TRUE]
+  indel_per_mb_non_excessive_alcohol <- df_tmp$Indel_per_mb[df_tmp$alcohol_group == FALSE]
+  df_indel_count_test_results$alcohol_truemut[[i]] <- indel_per_mb_excessive_alcohol
+  df_indel_count_test_results$alcohol_falsemut[[i]] <- indel_per_mb_non_excessive_alcohol
+  df_indel_count_test_results$alcohol_true_mean[i] <- mean(indel_per_mb_excessive_alcohol, na.rm = TRUE)
+  df_indel_count_test_results$alcohol_false_mean[i] <- mean(indel_per_mb_non_excessive_alcohol, na.rm = TRUE)
+  df_indel_count_test_results$alcohol_true_false_mean_diff[i] <- mean(indel_per_mb_excessive_alcohol, na.rm = TRUE) - mean(indel_per_mb_non_excessive_alcohol, na.rm = TRUE)
+  df_indel_count_test_results$alcohol_true_false_mean_ratio[i] <- mean(indel_per_mb_excessive_alcohol, na.rm = TRUE) / mean(indel_per_mb_non_excessive_alcohol, na.rm = TRUE)
+
+  model_indel_rate_smoking_alcohol_age <- glm.nb(Indel_per_mb ~ smoking_group + alcohol_group + Age, data = df_tmp)
+  df_indel_rate_model_coefficients <- tidy(model_indel_rate_smoking_alcohol_age)
+  df_indel_count_test_results$smoking_glm_pval_EvsN[i] <- df_indel_rate_model_coefficients$p.value[df_indel_rate_model_coefficients$term == "smoking_groupEver"]
+  df_indel_count_test_results$alcohol_glm_pval_TvsF[i] <- df_indel_rate_model_coefficients$p.value[df_indel_rate_model_coefficients$term == "alcohol_groupTRUE"]
+}
+
+df_indel_count_test_results_adjusted <- df_indel_count_test_results %>%
+  mutate(smoking_glm_fdr_EvsN = p.adjust(smoking_glm_pval_EvsN, method = "BH")) %>%
+  mutate(alcohol_glm_fdr_TvsF = p.adjust(alcohol_glm_pval_TvsF, method = "BH")) 
+
+df_indel_count_test_results_adjusted %>% 
+  dplyr::select(-smoking_evermut, -smoking_nevermut, -alcohol_truemut, -alcohol_falsemut) %>% 
+  write_tsv(str_glue("{outdir_table}/indel_stas_by_cancer_type_overview.tsv"))
+```
+
+```{r plots}
+df_res_smoking_P <- df_indel_count_test_results_adjusted %>% 
+  filter(smoking_glm_pval_EvsN < 0.01)
+smoking_label_P <- df_res_smoking_P %>% 
+  dplyr::select(cancertype, smoking_glm_pval_EvsN) %>% 
+  mutate(label = str_glue("{cancertype}, P={signif(smoking_glm_pval_EvsN, 2)}")) %>%
+  pull(label)
+df_res_smoking_q <- df_indel_count_test_results_adjusted %>% 
+  filter(smoking_glm_fdr_EvsN < 0.01)
+smoking_label_q <- df_res_smoking_q %>% 
+  dplyr::select(cancertype, smoking_glm_fdr_EvsN) %>% 
+  mutate(label = str_glue("{cancertype}, q={signif(smoking_glm_fdr_EvsN, 2)}")) %>%
+  pull(label)
+
+df_indel_per_case <- patient_data %>%
+    left_join(df_indel_summary, by = "Tumor_Sample_Barcode") %>%
+    mutate(Indel_per_mb = indelcount / target_exon_length_mb)
+
+p_average_smoking <- df_indel_per_case %>%
+  group_by(cancertype_CCAT, smoking_group) %>%
+  summarise(mean = mean(Indel_per_mb, na.rm = TRUE),
+            sd = sd(Indel_per_mb, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = all_cancertypes_fct)) %>%
+  mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) %>%
+  ggplot(aes(x = cancertype_CCAT, y = mean, group = smoking_group, fill = smoking_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7)) + 
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) + 
+  labs(x = "Tumor type", y = "Average of Indels per Mb", fill = "Smoking Status",
+       caption = str_glue("~glm.nb q < 0.01: {str_c(smoking_label_q, collapse = ', ')}")) +
+  theme(aspect.ratio = 1 / 5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  scale_fill_manual(values = Smoking2groups_colors) +
+  coord_cartesian(ylim = c(0, 5)) +
+  scale_y_continuous(breaks = seq(0, 5, by = 1), expand = c(0, 0))
+
+df_res_alcohol_P <- df_indel_count_test_results_adjusted %>% 
+  filter(alcohol_glm_pval_TvsF < 0.01)
+alcohol_label_P <- df_res_alcohol_P %>% 
+  dplyr::select(cancertype, alcohol_glm_pval_TvsF) %>% 
+  mutate(label = str_glue("{cancertype}, P={signif(alcohol_glm_pval_TvsF, 2)}")) %>%
+  pull(label)
+df_res_alcohol_q <- df_indel_count_test_results_adjusted %>% 
+  filter(alcohol_glm_fdr_TvsF < 0.01)
+alcohol_label_q <- df_res_alcohol_q %>% 
+  dplyr::select(cancertype, alcohol_glm_fdr_TvsF) %>% 
+  mutate(label = str_glue("{cancertype}, q={signif(alcohol_glm_fdr_TvsF, 2)}")) %>%
+  pull(label)
+
+p_average_alcohol <- df_indel_per_case %>%
+  group_by(cancertype_CCAT, alcohol_group) %>%
+  summarise(mean = mean(Indel_per_mb, na.rm = TRUE),
+            sd = sd(Indel_per_mb, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = all_cancertypes_fct)) %>%
+  mutate(alcohol_group = factor(alcohol_group, levels = c("FALSE", "TRUE"))) %>%
+  ggplot(aes(x = cancertype_CCAT, y = mean, group = alcohol_group, fill = alcohol_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7)) + 
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) +
+  labs(x = "Tumor type", y = "Average of Indels per Mb", fill = "Alcohol Status",
+       caption = str_glue("~glm.nb q < 0.01: {str_c(alcohol_label_q, collapse = ', ')}")) +
+  theme(aspect.ratio = 1 / 5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  scale_fill_manual(values = Alcohol_colors) +
+  coord_cartesian(ylim = c(0, 5)) +
+  scale_y_continuous(breaks = seq(0, 5, by = 1), expand = c(0, 0))
+
+p_knit <- p_average_smoking / p_average_alcohol
+
+pdf(str_glue("{outdir_pdf}/indel_mean_number_per_mb_by_smoking_and_alcohol.pdf"), width = 10, height = 10)
+print(p_knit)
+dev.off()
+
+p_knit
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

@@ -1,0 +1,120 @@
+---
+title: "Number of alterations"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(readxl)
+```
+
+```{r source}
+source("R/utils.R", local = TRUE)
+```
+
+```{r read in merged data, warning=TRUE, message=FALSE}
+merged_data <- read_csv("result/table/data_preparation/merged/merged_patient_data2.csv", na = "", guess_max = 50000)
+```
+
+```{r preparation}
+organ_names <- list.files("../../../ccat_data/ver20251219/",
+                          full.names = FALSE, recursive = FALSE)
+organ_names <- setdiff(organ_names, "md5sum.txt")
+organ_names[1:3]
+```
+
+```{r numbers, warning=TRUE, message=FALSE}
+report_colnames_df <- read_xlsx("data/colnames_ver202512.xlsx", "report") %>%
+  filter(Number_columns == "TRUE")
+head(report_colnames_df)
+
+report_cols <- report_colnames_df
+report_cols["coltypes"][report_cols["coltypes"] == "character"] <- "c"
+report_cols["coltypes"][report_cols["coltypes"] == "numeric"] <- "n"
+report_cols["coltypes"][report_cols["coltypes"] == "logical"] <- "l"
+report_cols["coltypes"][report_cols["coltypes"] == "date"] <- "D"
+report_cols_collapsed <- paste(report_cols$coltypes, collapse = "")
+
+number_data <- list()
+for (organ in organ_names) {
+  organ_number_data <- read_csv(paste0("result/table/data_preparation/report/", organ, "/number_data.csv"),
+                                       col_types = report_cols_collapsed)
+  number_data[[organ]] <- organ_number_data
+}
+number_data <- bind_rows(number_data)
+```
+
+```{r numbers2, warning=TRUE, message=FALSE}
+number_data2 <- list()
+for (organ in organ_names) {
+  SNV_data <- read_csv(paste0("result/table/data_preparation/report/", organ, "/small_scale_variant_data.csv")) %>%
+    group_by(Tumor_Sample_Barcode) %>%
+    tally() %>%
+    ungroup() %>%
+    dplyr::rename(SNV_num = n)
+  CNV_data <- read_csv(paste0("result/table/data_preparation/report/", organ, "/CNV_data.csv")) %>%
+    group_by(Tumor_Sample_Barcode) %>%
+    tally() %>%
+    ungroup() %>%
+    dplyr::rename(CNA_num = n)
+  SV_data <- read_csv(paste0("result/table/data_preparation/report/", organ, "/rearrangement_data.csv")) %>%
+    group_by(Tumor_Sample_Barcode) %>%
+    tally() %>%
+    ungroup() %>%
+    dplyr::rename(Rearrangement_num = n)
+  organ_number_data2 <- SNV_data %>% 
+    full_join(CNV_data, by = "Tumor_Sample_Barcode") %>%
+    full_join(SV_data, by = "Tumor_Sample_Barcode") %>% 
+    mutate(across(everything(), ~replace_na(., 0)))
+  number_data2[[organ]] <- organ_number_data2
+}
+number_data2 <- bind_rows(number_data2)
+```
+
+```{r merge, message=FALSE, warning=TRUE}
+alt_count_cols <- c("Num_of_somatic_alts", "SNV_num", "CNA_num", "Rearrangement_num")
+
+number_data_per_case <- number_data %>% 
+  dplyr::select(Tumor_Sample_Barcode, Num_of_somatic_alts) %>%
+  distinct()
+
+stopifnot(!any(duplicated(number_data_per_case$Tumor_Sample_Barcode)))
+
+number_data_summary <- number_data_per_case %>% 
+  left_join2(number_data2, by = "Tumor_Sample_Barcode") %>% 
+  mutate(across(all_of(alt_count_cols), ~ replace_na(.x, 0)))
+print(number_data_summary)
+```
+
+```{r join to patient data, message=FALSE, warning=TRUE}
+merged_data2 <- merged_data %>% 
+  left_join2(number_data_summary, by = "Tumor_Sample_Barcode") %>% 
+  mutate(across(all_of(alt_count_cols), ~ replace_na(.x, 0)))
+
+stopifnot(nrow(merged_data2) == nrow(merged_data))
+stopifnot(!any(is.na(merged_data2$Num_of_somatic_alts)))
+
+print("Number of cases without any SNV / CNV / rearrangement")
+merged_data2 %>% 
+  filter(SNV_num == 0 & CNA_num == 0 & Rearrangement_num == 0) %>% 
+  nrow()
+
+merged_data2 %>% 
+  dplyr::select(all_of(alt_count_cols)) %>% 
+  summary()
+```
+
+```{r save}
+merged_data2 %>% 
+  write_excel_csv("result/table/data_preparation/merged/merged_patient_data3.csv", na = "")
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

@@ -1,0 +1,207 @@
+---
+title: "Cancer type"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(readxl)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r source}
+source("R/utils.R", local = TRUE)
+```
+
+```{r directory, message=FALSE, warning=TRUE}
+dir.create("result/table/data_preparation/cancer_type/converter/", showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r data, message=FALSE, warning=TRUE}
+merged_data <- read_csv("result/table/data_preparation/merged/merged_patient_data5.csv",
+                        na = "",
+                        guess_max = 50000)
+
+problems_col <- problems(merged_data)$col %>% unique
+names(merged_data)[problems_col]
+
+OncoTree_cancertype_df <- read_xlsx("ref/Oncotree_tumor_types_with_modifications.xlsx")
+```
+
+```{r converter}
+OncoTree_cancertype_df2 <- OncoTree_cancertype_df %>%
+  mutate(across(starts_with("level_"), ~ str_match(., "\\(([^\\)]*)\\)$")[, 2])) %>% 
+  dplyr::select(level_2, level_3, level_4, level_5, level_6, level_7)
+
+tmp1 <- OncoTree_cancertype_df2 %>% 
+  filter(!is.na(level_2)) %>% 
+  dplyr::select(level_2) %>% 
+  mutate(OncoTree_CODE_Final = level_2) %>% 
+  dplyr::rename(Oncotree_CODE = level_2)
+tmp2 <- OncoTree_cancertype_df2 %>% 
+  filter(!is.na(level_3)) %>%
+  dplyr::select(level_2, level_3) %>% 
+  dplyr::rename(OncoTree_CODE_Final = level_2) %>% 
+  dplyr::rename(Oncotree_CODE = level_3)
+tmp3 <- OncoTree_cancertype_df2 %>% 
+  filter(!is.na(level_4)) %>%
+  dplyr::select(level_2, level_4) %>% 
+  dplyr::rename(OncoTree_CODE_Final = level_2) %>% 
+  dplyr::rename(Oncotree_CODE = level_4)
+tmp4 <- OncoTree_cancertype_df2 %>%
+  filter(!is.na(level_5)) %>%
+  dplyr::select(level_2, level_5) %>% 
+  dplyr::rename(OncoTree_CODE_Final = level_2) %>% 
+  dplyr::rename(Oncotree_CODE = level_5)
+tmp5 <- OncoTree_cancertype_df2 %>%
+  filter(!is.na(level_6)) %>%
+  dplyr::select(level_2, level_6) %>% 
+  dplyr::rename(OncoTree_CODE_Final = level_2) %>% 
+  dplyr::rename(Oncotree_CODE = level_6)
+tmp6 <- OncoTree_cancertype_df2 %>%
+  filter(!is.na(level_7)) %>%
+  dplyr::select(level_2, level_7) %>% 
+  dplyr::rename(OncoTree_CODE_Final = level_2) %>% 
+  dplyr::rename(Oncotree_CODE = level_7)
+
+OncoTree_annotator <- bind_rows(tmp1, tmp2, tmp3, tmp4, tmp5, tmp6) %>% 
+  unique()
+print(OncoTree_annotator)
+```
+
+```{r converter2}
+OncoTree_cancertype_df3 <- OncoTree_cancertype_df %>%
+  mutate(across(starts_with("level_"), ~ str_match(., "\\(([^\\)]*)\\)$")[, 2]))
+
+tmp7 <- OncoTree_cancertype_df3 %>%
+  filter(is.na(level_2)) %>% 
+  dplyr::select(level_1, metamaintype) %>% 
+  dplyr::rename(Oncotree_CODE = level_1)
+tmp8 <- OncoTree_cancertype_df3 %>% 
+  filter(!is.na(level_2)) %>%
+  filter(is.na(level_3)) %>% 
+  dplyr::select(level_2, metamaintype) %>% 
+  dplyr::rename(Oncotree_CODE = level_2)
+tmp9 <- OncoTree_cancertype_df3 %>%
+  filter(!is.na(level_3)) %>%
+  filter(is.na(level_4)) %>% 
+  dplyr::select(level_3, metamaintype) %>%
+  dplyr::rename(Oncotree_CODE = level_3)
+tmp10 <- OncoTree_cancertype_df3 %>%
+  filter(!is.na(level_4)) %>%
+  filter(is.na(level_5)) %>% 
+  dplyr::select(level_4, metamaintype) %>%
+  dplyr::rename(Oncotree_CODE = level_4)
+tmp11 <- OncoTree_cancertype_df3 %>%
+  filter(!is.na(level_5)) %>%
+  filter(is.na(level_6)) %>% 
+  dplyr::select(level_5, metamaintype) %>%
+  dplyr::rename(Oncotree_CODE = level_5)
+tmp12 <- OncoTree_cancertype_df3 %>%
+  filter(!is.na(level_6)) %>%
+  filter(is.na(level_7)) %>% 
+  dplyr::select(level_6, metamaintype) %>%
+  dplyr::rename(Oncotree_CODE = level_6)
+tmp13 <- OncoTree_cancertype_df3 %>%
+  filter(!is.na(level_7)) %>% 
+  dplyr::select(level_7, metamaintype) %>%
+  dplyr::rename(Oncotree_CODE = level_7)
+
+OncoTree_annotator2 <- bind_rows(tmp7, tmp8, tmp9, tmp10, tmp11, tmp12, tmp13) %>%
+  unique()
+OncoTree_annotator2
+```
+
+```{r save}
+OncoTree_annotator %>% 
+  write_tsv("result/table/data_preparation/cancer_type/converter/oncotree_annotator_automatic.tsv")
+OncoTree_annotator2 %>% 
+  write_tsv("result/table/data_preparation/cancer_type/converter/oncotree_annotator2_automatic.tsv")
+
+merged_data2 <- merged_data %>% 
+  left_join2(OncoTree_annotator)
+```
+
+```{r merge}
+merged_data3 <- merged_data2 %>%
+  dplyr::rename(OncoTree_CODE_Final_narrow = OncoTree_CODE_Final) %>% 
+  left_join(OncoTree_annotator2) %>%
+  dplyr::rename(OncoTree_CODE_Final_wide = metamaintype) %>%
+  mutate(OncoTree_CODE_Final_narrow2 = if_else(is.na(OncoTree_CODE_Final_narrow), ONCOTREE_Level1, OncoTree_CODE_Final_narrow)) %>%
+  mutate(OncoTree_CODE_Final_narrow2 = if_else(OncoTree_CODE_Final_narrow2 == "WHO_BRAIN", "BRAIN", OncoTree_CODE_Final_narrow2)) %>%
+  left_join(OncoTree_annotator2, by = c("OncoTree_CODE_Final_narrow2" = "Oncotree_CODE")) %>%
+  dplyr::rename(OncoTree_CODE_Final_wide2 = metamaintype) %>% 
+  dplyr::select(-OncoTree_CODE_Final_narrow2) %>% 
+  mutate(OncoTree_CODE_Final_wide = if_else(is.na(OncoTree_CODE_Final_wide), OncoTree_CODE_Final_wide2, OncoTree_CODE_Final_wide)) 
+
+merged_data3 %>%
+  filter(OncoTree_CODE_Final_wide != OncoTree_CODE_Final_wide2) %>% 
+  count(Oncotree_CODE, OncoTree_CODE_Final_narrow,
+        OncoTree_CODE_Final_wide, OncoTree_CODE_Final_wide2)
+
+merged_data4 <- merged_data3 %>% 
+  mutate(OncoTree_CODE_Final_wide = if_else(Oncotree_CODE %in%  c("EPM", "MELC", "PCNSM", "SCLC"),
+                                            OncoTree_CODE_Final_wide, 
+                                            OncoTree_CODE_Final_wide2)) %>% 
+  dplyr::select(-OncoTree_CODE_Final_wide2)
+```
+
+```{r manual annotation}
+merged_data5 <- merged_data4 %>% 
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE %in% c("GBC", "GBASC", "GBAD", "SCGBC"), "GBC", OncoTree_CODE_Final_narrow)) %>% 
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE %in% c("CHOL", "EHCH", "IHCH", "PHCH"), "CHOL", OncoTree_CODE_Final_narrow)) %>%
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE == "COAD", "COAD", OncoTree_CODE_Final_narrow)) %>% 
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE == "READ", "READ", OncoTree_CODE_Final_narrow)) %>% 
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE == "LUAD", "LUAD", OncoTree_CODE_Final_narrow)) %>% 
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE == "LUSC", "LUSC", OncoTree_CODE_Final_narrow)) %>%
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE == "LUSC", "LUSC", OncoTree_CODE_Final_narrow)) %>%
+  mutate(OncoTree_CODE_Final_narrow = if_else(Oncotree_CODE %in%c("GEJ",
+                                                                  "STAS",
+                                                                  "GRC",
+                                                                  "STSC",
+                                                                  "STAD", "DSTAD", "ISTAD", "MSTAD", "PSTAD", "TSTAD",
+                                                                  "USTAD", "SPDAC", "SSRCC"
+                                                                  ), 
+                                              "GAC", OncoTree_CODE_Final_narrow)) %>%
+  mutate(OncoTree_CODE_Final_narrow = if_else(OncoTree_CODE_Final_narrow == "SIC", "SBC", OncoTree_CODE_Final_narrow))
+```
+
+```{r}
+merged_data4 %>% 
+  filter(OncoTree_CODE_Final_narrow %in% c("ICPN", "IPN")) %>% 
+  count(Oncotree_CODE)
+
+merged_data4 %>% 
+  filter(OncoTree_CODE_Final_narrow == "COADREAD") %>% 
+  count(OncoTree_CODE_Final_narrow, Oncotree_CODE)
+
+merged_data4 %>% 
+  filter(OncoTree_CODE_Final_narrow == "EGC") %>% 
+  count(OncoTree_CODE_Final_narrow, Oncotree_CODE)
+
+merged_data5 %>% 
+  filter(OncoTree_CODE_Final_narrow %in% c("GAC", "EGC")) %>% 
+  count(OncoTree_CODE_Final_narrow, Oncotree_CODE)
+```
+
+```{r save2}
+merged_data5 %>% 
+  write_excel_csv("result/table/data_preparation/merged/merged_patient_data6.csv", na = "")
+
+merged_data5 %>% 
+  count(ONCOTREE_Level1,
+        OncoTree_CODE_Final_narrow, 
+        OncoTree_CODE_Final_wide) %>% 
+  write_tsv("result/table/data_preparation/cancer_type/ONCOTREE_Level1_OncoTree_CODE_Final_narrow_wide.tsv", na = "")
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

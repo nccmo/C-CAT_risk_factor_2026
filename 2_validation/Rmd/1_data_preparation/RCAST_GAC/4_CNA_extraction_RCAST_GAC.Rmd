@@ -1,0 +1,61 @@
+---
+title: "CNA alteration case-list extraction (RCAST_GAC, from raw CN-ratio data, median>=4 threshold)"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+```
+
+```{r helper function}
+ExtractRatioAMPCases <- function(ratio_file, gene, threshold = 4) {
+  df_gene <- read_tsv_chunked(
+    ratio_file,
+    callback = DataFrameCallback$new(function(df, pos) filter(df, gene == !!gene)),
+    col_types = cols(.default = col_character()),
+    chunk_size = 500000,
+    progress = FALSE
+  )
+
+  if (nrow(df_gene) == 0) {
+    warning(str_glue("Gene {gene} not found in {ratio_file}; returning an empty case list"))
+  }
+
+  df_gene %>%
+    mutate(median = as.numeric(median)) %>%
+    filter(!is.na(median) & median >= threshold) %>%
+    distinct(sample) %>%
+    transmute(`Patient ID` = sample, `Sample ID` = sample)
+}
+```
+
+```{r RCAST_GAC CNA extraction}
+outdir_rcast <- "result/table/data_preparation/RCAST_GAC"
+dir.create(outdir_rcast, recursive = TRUE, showWarnings = FALSE)
+
+rcast_ratio_file <- "../../data/RCAST_GAC/CNA/GC_CNratio_RCAST_only.tsv"
+
+rcast_ratio_targets <- tribble(
+  ~gene,      ~outfile,
+  "CCNE1",    "CCNE1amp_cases.tsv",
+  "KRAS",     "KRASamp_cases.tsv",
+  "VEGFA",    "VEGFAamp_cases.tsv",
+  "ZNF217",   "ZNF217amp_cases.tsv"
+)
+
+for (i in seq_len(nrow(rcast_ratio_targets))) {
+  df_out <- ExtractRatioAMPCases(rcast_ratio_file, rcast_ratio_targets$gene[i])
+  write_tsv(df_out, file.path(outdir_rcast, rcast_ratio_targets$outfile[i]))
+  message(str_glue("RCAST_GAC {rcast_ratio_targets$gene[i]} amp (median>=4): {nrow(df_out)} patients"))
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

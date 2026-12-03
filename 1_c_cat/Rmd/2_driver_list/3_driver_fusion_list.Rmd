@@ -1,0 +1,210 @@
+---
+title: "Driver fusion list"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/driver_list")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in patient data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+all_cancertypes <- sort(unique(patient_data$cancertype_CCAT))
+print("Number of cancer types")
+length(all_cancertypes)
+```
+
+```{r modify patient data}
+df_sample_cancertype <- patient_data %>% 
+  select(Tumor_Sample_Barcode, cancertype_CCAT)
+df_sample_cancertype
+```
+
+```{r read in driver fusion candidate}
+hgnc_symbol_updates <- c(
+  "SEPT14"   = "SEPTIN14",
+  "KIAA1598" = "SHTN1",
+  "KIAA1468" = "RELCH",
+  "KIRREL"   = "KIRREL1",
+  "COL4A3BP" = "CERT1"
+)
+
+df_sample_fusions <- read_csv("result/table/data_preparation/merged/merged_Rearrangement_data.csv", na = c("", "NA", ".")) %>%
+  filter(Alt == "fusion") %>% 
+  mutate(
+    fusion_sep = if_else(str_detect(Gene, "\\|"), Gene, str_replace(Gene, "-", "|"))
+  ) %>%
+  separate(fusion_sep, into = c("gene1", "gene2"), sep = "\\|", remove = FALSE) %>%
+  mutate(across(c(gene1, gene2),
+                ~ dplyr::coalesce(unname(hgnc_symbol_updates[.x]), .x))) %>%
+  rowwise() %>% 
+  mutate(
+    sorted_genes = list(sort(c(gene1, gene2))),
+    gene1_fct = sorted_genes[[1]],  
+    gene2_fct = sorted_genes[[2]],  
+    fusion1 = str_glue("{gene1_fct}::{gene2_fct}")
+  ) %>%
+  ungroup() %>% 
+  distinct(Tumor_Sample_Barcode, fusion1, gene1_fct, gene2_fct) %>% 
+  left_join(df_sample_cancertype, by = "Tumor_Sample_Barcode") %>% 
+  filter(!is.na(cancertype_CCAT)) 
+print(df_sample_fusions)
+
+print("Old HGNC symbols normalized in the C-CAT rearrangement data")
+tibble(
+  old_symbol = names(hgnc_symbol_updates),
+  new_symbol = unname(hgnc_symbol_updates)
+) %>%
+  mutate(n_fusion_rows = map_int(
+    new_symbol,
+    ~ sum(df_sample_fusions$gene1_fct == .x | df_sample_fusions$gene2_fct == .x)
+  )) %>%
+  print()
+```
+
+```{r read in Mitelman db}
+df_mitelman_fusion_pairs <- read_csv("ref/mitelmandb/mitelmandb_genefusion.csv") %>%
+  mutate(gene1 = str_extract(`Fusion Gene`, "^[^:]+(?=::)"),
+         gene2 = str_extract(`Fusion Gene`, "(?<=::).*")) %>%
+  mutate(gene1_fct = pmin(gene1, gene2), 
+         gene2_fct = pmax(gene1, gene2), 
+         fusion1 = str_glue("{gene1_fct}::{gene2_fct}")) %>%
+  distinct(fusion1)
+print(df_mitelman_fusion_pairs)
+
+df_sample_fusions_annotated <- df_sample_fusions %>% 
+  mutate(is_mitel = if_else(fusion1 %in% df_mitelman_fusion_pairs$fusion1, TRUE, FALSE))
+print(df_sample_fusions_annotated)
+
+write_tsv(df_sample_fusions_annotated, "result/table/data_preparation/merged/merged_fusion_data_in_majorcancertypes.tsv")
+```
+
+```{r calculate number of samples with fusions}
+print("Number of fusions reported in Mitelman")
+table(df_sample_fusions_annotated$is_mitel)
+
+df_known_fusion_pairs <- df_sample_fusions_annotated %>% 
+  filter(is_mitel == TRUE) %>% 
+  distinct(fusion1)
+
+df_fusion_pair_frequency <- expand.grid(
+  cancertype = all_cancertypes,
+  fusion = df_known_fusion_pairs$fusion1
+) %>%
+  as_tibble()
+
+for (i in seq_len(nrow(df_fusion_pair_frequency))) {
+  current_cancertype <- df_fusion_pair_frequency$cancertype[i]
+  current_fusion_pair <- df_fusion_pair_frequency$fusion[i]
+  df_current_cancertype_samples <- patient_data %>% 
+    filter(cancertype_CCAT == current_cancertype)
+  n_total_samples_current <- nrow(df_current_cancertype_samples)
+
+  df_current_fusion_samples <- df_sample_fusions_annotated %>% 
+    filter(is_mitel == TRUE) %>%
+    filter(Tumor_Sample_Barcode %in% df_current_cancertype_samples$Tumor_Sample_Barcode) %>%
+    filter(fusion1 == current_fusion_pair) %>% 
+    select(Tumor_Sample_Barcode) %>% 
+    unique()
+  n_altered_samples_current <- nrow(df_current_fusion_samples)
+  fusion_sample_fraction_current <- n_altered_samples_current / n_total_samples_current
+  df_fusion_pair_frequency[i, "total_sample"] <- n_total_samples_current
+  df_fusion_pair_frequency[i, "alt_num"] <- n_altered_samples_current
+  df_fusion_pair_frequency[i, "frac_mut"] <- fusion_sample_fraction_current
+}
+print(df_fusion_pair_frequency)
+```
+
+```{r kinase/activating gene fusion}
+kinase_genes <- read_tsv("data/driver_candidates/kinase_genes.txt") %>% 
+  pull(kinase_genes) %>% 
+  unique()
+activating_genes <- read_tsv("data/driver_candidates/activating_genes.txt") %>% 
+  pull(activating_genes) %>% 
+  unique()
+driver_fusion_candidate_genes <- unique(c(kinase_genes, activating_genes))
+
+df_fusion_pair_candidates <- df_fusion_pair_frequency %>% 
+  mutate(gene1 = str_extract(fusion, "^[^:]+(?=::)"),
+         gene2 = str_extract(fusion, "(?<=::).*")) %>%
+  mutate(gene = map2(gene1, gene2, function(g1, g2) {
+    hits <- intersect(c(g1, g2), driver_fusion_candidate_genes)
+    if (length(hits) == 0) NA_character_ else hits
+  })) %>% 
+  unnest(cols = gene)
+df_fusion_pair_candidates
+
+df_fusion_pair_candidates %>% 
+  filter(is.na(gene))
+
+df_fusion_pair_candidates %>% 
+  filter(is.na(gene)) %>% 
+  arrange(-frac_mut)
+```
+
+```{r fusion freq cutoff}
+df_cancertype_sample_counts <- patient_data %>% 
+  count(cancertype_CCAT, name = "total_sample") %>% 
+  dplyr::rename(cancertype = cancertype_CCAT)
+
+df_fusion_pair_candidate_gene_map <- df_fusion_pair_candidates %>% 
+  distinct(fusion, gene) %>% 
+  mutate(fusion = as.character(fusion))
+
+df_fusion_gene_frequency <- df_sample_fusions_annotated %>% 
+  filter(is_mitel == TRUE) %>% 
+  mutate(fusion1 = as.character(fusion1)) %>% 
+  left_join(df_fusion_pair_candidate_gene_map, by = c("fusion1" = "fusion")) %>% 
+  distinct(cancertype_CCAT, gene, Tumor_Sample_Barcode) %>% 
+  count(cancertype_CCAT, gene, name = "n_fusion") %>% 
+  dplyr::rename(cancertype = cancertype_CCAT) %>% 
+  left_join(df_cancertype_sample_counts, by = "cancertype") %>% 
+  mutate(frac_alt = n_fusion / total_sample)
+
+min_frac_alt_driver_fusion <- 0.01
+min_alt_num_driver_fusion  <- 10
+
+df_fusion_gene_frequency %>% 
+  filter(frac_alt >= min_frac_alt_driver_fusion,
+         n_fusion >= min_alt_num_driver_fusion)
+
+df_fusion_dropped_by_min_cases <- df_fusion_gene_frequency %>% 
+  filter(frac_alt >= min_frac_alt_driver_fusion,
+         n_fusion < min_alt_num_driver_fusion) %>% 
+  arrange(cancertype, gene)
+print(str_glue(
+  "Dropped by n_fusion >= {min_alt_num_driver_fusion}: ",
+  "{nrow(df_fusion_dropped_by_min_cases)} cancertype x gene pairs"
+))
+print(df_fusion_dropped_by_min_cases, n = Inf)
+
+df_driver_fusion_list <- df_fusion_gene_frequency %>% 
+  filter(frac_alt >= min_frac_alt_driver_fusion,
+         n_fusion >= min_alt_num_driver_fusion) 
+
+df_driver_fusion_list %>%  
+  write_tsv(str_glue("{outdir_table}/driver_fusion_genes.tsv"))
+
+length(unique(df_driver_fusion_list$gene))
+length(unique(df_driver_fusion_list$cancertype))
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

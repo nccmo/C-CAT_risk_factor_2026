@@ -1,0 +1,298 @@
+---
+title: "DEG + GSEA analysis: NNK-treated vs untreated (GSE119517, 50 days)"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(fgsea)
+library(logging)
+library(ggrepel)
+library(edgeR)
+library(limma)
+library(patchwork)
+library(org.Mm.eg.db)
+```
+
+```{r make directory}
+outdir_table <- "result/table/RNAseq/NNK_mouse/"
+outdir_pdf <- "result/pdf/RNAseq/NNK_mouse/"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r source}
+source("R/colors.R")
+source("R/RNAanalysis_mouse.R")
+```
+
+```{r read in expressiondata}
+df_exp <- read_tsv("data/Srinivasan_CancerRes_2018_shirokane/gene_counts.txt",
+                   comment = "#") %>% 
+  dplyr::select(-Chr, -Start, -End, -Strand, -Length) %>% 
+  rename_with(
+    ~ .x %>% 
+      str_remove("^.*/") %>%
+      str_remove("Aligned\\.sortedByCoord\\.out\\.bam$"),
+    ends_with(".bam")
+  )
+df_exp
+```
+
+```{r filter protein coding}
+gtf_mm <- rtracklayer::import("ref/ensembl/Mus_musculus.GRCm38.82.gtf.gz")
+pc_genes <- gtf_mm %>%
+  as.data.frame() %>%
+  filter(type == "gene", gene_biotype == "protein_coding") %>%
+  pull(gene_id) %>% unique()
+
+df_exp <- df_exp %>% filter(str_remove(Geneid, "\\.[0-9]+$") %in% pc_genes)
+
+loginfo("protein-coding genes: %d", nrow(df_exp))
+```
+
+```{r groups}
+untreated_samples <- c("SRR7789349", "SRR7789350", "SRR7789351")
+nnk_samples       <- c("SRR7789352", "SRR7789353", "SRR7789354")
+avail_samples     <- c(untreated_samples, nnk_samples)
+
+stopifnot(all(avail_samples %in% colnames(df_exp)))
+```
+
+```{r matrix}
+.ensg_mm <- str_remove(df_exp$Geneid, "\\.[0-9]+$")
+.entrez_list <- AnnotationDbi::mapIds(
+  org.Mm.eg.db,
+  keys = .ensg_mm,
+  keytype = "ENSEMBL",
+  column = "ENTREZID",
+  multiVals = "list"
+)
+.entrez_list <- lapply(.entrez_list, function(x) {
+  x <- as.character(x)
+  unique(x[!is.na(x) & nzchar(x)])
+})
+.entrez_uniq <- vapply(.entrez_list[.ensg_mm],
+                       function(x) if (length(x) == 1L) x else NA_character_,
+                       character(1))
+
+message(sprintf("Ensembl -> Entrez: 一意 %d / 多対応により除外 %d / 対応なし %d (計 %d)",
+                sum(!is.na(.entrez_uniq)),
+                sum(lengths(.entrez_list[.ensg_mm]) > 1L),
+                sum(lengths(.entrez_list[.ensg_mm]) == 0L),
+                length(.ensg_mm)))
+
+.entrez_tab <- table(.entrez_uniq[!is.na(.entrez_uniq)])
+message(sprintf("複数のEnsembl遺伝子が同一Entrezに対応: %d entrez / 除外される行 %d",
+                sum(.entrez_tab > 1L),
+                sum(.entrez_tab[.entrez_tab > 1L])))
+
+df_exp_entrez <- df_exp %>% 
+  mutate(entrezgene_id = unname(.entrez_uniq)) %>% 
+  filter(!is.na(entrezgene_id)) %>% 
+  add_count(entrezgene_id, name = "n_ensembl") %>% 
+  filter(n_ensembl == 1L) %>% 
+  dplyr::select(entrezgene_id, all_of(avail_samples))
+
+stopifnot(!any(duplicated(df_exp_entrez$entrezgene_id)))
+
+loginfo("Ensembl <-> Entrez 1:1 の protein-coding 遺伝子: %d / %d", nrow(df_exp_entrez), nrow(df_exp))
+
+mat_exp <- df_exp_entrez %>%
+  column_to_rownames("entrezgene_id") %>%
+  as.matrix()
+geneids <- as.character(rownames(mat_exp))
+length(geneids)
+length(unique(geneids))
+
+mat_untreated <- mat_exp[, untreated_samples]
+mat_nnk       <- mat_exp[, nnk_samples]
+
+loginfo("NNK samples: %d", ncol(mat_nnk))
+loginfo("Untreated samples: %d", ncol(mat_untreated))
+```
+
+```{r DEG}
+df_res_NNKvsCtrl <- edgeR_limmavoom(mat_nnk, mat_untreated)
+
+df_res_NNKvsCtrl %>%
+  write_tsv(str_glue("{outdir_table}/DEG_output_NNK_vs_untreated.tsv"))
+
+summary(df_res_NNKvsCtrl$log2FoldChange)
+logfc_threshold <- 0.5
+p_threshold <- 0.01
+
+df_res_NNKvsCtrl %>%
+  mutate(
+    diffexpressed = case_when(
+      log2FoldChange >= logfc_threshold & pvalue < p_threshold  ~ "UP",
+      log2FoldChange <= -logfc_threshold & pvalue < p_threshold ~ "DOWN",
+      TRUE ~ "NO"
+   )) %>% 
+   pull(diffexpressed) %>%
+   table(useNA = "ifany") 
+
+pdf(str_glue("{outdir_pdf}/volcano_NNK_vs_untreated.pdf"), width = 6, height = 6)
+PlotVolcanoP(df_res_NNKvsCtrl, "NNK vs untreated", logFC_cap = 2.5, "Smoking", label_genes = FALSE)
+dev.off()
+
+pdf(str_glue("{outdir_pdf}/volcano_NNK_vs_untreated_wide.pdf"), width = 9, height = 6)
+print(PlotVolcanoP(df_res_NNKvsCtrl, "NNK vs untreated", logFC_cap = 2.5, "Smoking", label_genes = FALSE,
+                   point_size = 4, point_stroke = 0) + theme(aspect.ratio = 2 / 3))
+dev.off()
+
+genevec_stats_NNKvsCtrl <- df_res_NNKvsCtrl$stat
+names(genevec_stats_NNKvsCtrl) <- df_res_NNKvsCtrl$entrezgene_id
+```
+
+```{r GSEA}
+set.seed(123)
+res_NNKvsCtrl <- performGSEA(genevec_stats_NNKvsCtrl)
+
+res_NNKvsCtrl %>%
+  writexl::write_xlsx(
+    path = str_glue("{outdir_table}/fgsea_msigdb_hallmark_NNK_vs_untreated.xlsx")
+  )
+```
+
+```{r GSEA plot}
+padj_cutoff <- 0.001
+NES_cutoff <- 2.5
+
+df_hallmark_NNKvsCtrl <- res_NNKvsCtrl[[gmt_hallmark_mm]] %>% 
+  mutate(pathway2 = str_remove(pathway, "HALLMARK_")) %>% 
+  mutate(pathway2 = str_replace_all(pathway2, "_", " ")) %>% 
+  mutate(pathway2 = str_to_sentence(pathway2))
+
+pathway_order <- df_hallmark_NNKvsCtrl %>%
+  filter(padj < padj_cutoff & abs(NES) >= NES_cutoff) %>%
+  arrange(NES) %>%
+  pull(pathway2)
+p_hallmark_bar <- df_hallmark_NNKvsCtrl %>% 
+  filter(padj < padj_cutoff & abs(NES) >= NES_cutoff) %>%
+  mutate(NES = case_when(
+    NES > 6 ~ 6,
+    NES < -6 ~ -6,
+    TRUE ~ NES
+  )) %>%
+  mutate(pathway2 = factor(pathway2, levels = pathway_order)) %>%
+  ggplot(aes(x = NES, y = pathway2, fill = NES > 0)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = c("TRUE" = "red", "FALSE" = "blue")) +
+  labs(
+    title = str_glue("GSEA Hallmark pathways\nNNK({ncol(mat_nnk)}) vs untreated({ncol(mat_untreated)})"),
+    subtitle = str_glue("Filtered by padj < {padj_cutoff} and |NES| >= {NES_cutoff}"),
+    x = "NES",
+    y = NULL
+  ) +
+  scale_x_continuous(limits = c(-6, 6), breaks = seq(-6, 6, 3)) +
+  theme(axis.text.y = element_text(size = 11),
+        legend.position = "none")
+
+p_hallmark_bar + theme(aspect.ratio = 1)
+ggsave(str_glue("{outdir_pdf}/GSEA_Hallmark_NES_barplot_NNK_vs_untreated.pdf"), width = 8, height = 8)
+
+BARPLOT_PAD_IN <- 1.3
+BARPLOT_PER_BAR_IN <- 0.35
+n_bar_hallmark <- length(pathway_order)
+ggsave(str_glue("{outdir_pdf}/GSEA_Hallmark_NES_barplot_NNK_vs_untreated_barheight.pdf"),
+       plot = p_hallmark_bar,
+       width = 8,
+       height = BARPLOT_PAD_IN + BARPLOT_PER_BAR_IN * n_bar_hallmark,
+       limitsize = FALSE)
+
+TOP_N_BAR <- 15
+pathway_order_top15 <- df_hallmark_NNKvsCtrl %>%
+  filter(padj < padj_cutoff & abs(NES) >= NES_cutoff) %>%
+  slice_max(abs(NES), n = TOP_N_BAR, with_ties = FALSE) %>%
+  arrange(NES) %>%
+  pull(pathway2)
+p_hallmark_bar_top15 <- df_hallmark_NNKvsCtrl %>%
+  filter(pathway2 %in% pathway_order_top15) %>%
+  mutate(NES = case_when(
+    NES > 6 ~ 6,
+    NES < -6 ~ -6,
+    TRUE ~ NES
+  )) %>%
+  mutate(pathway2 = factor(pathway2, levels = pathway_order_top15)) %>%
+  ggplot(aes(x = NES, y = pathway2, fill = NES > 0)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = c("TRUE" = "red", "FALSE" = "blue")) +
+  labs(
+    title = str_glue("GSEA Hallmark pathways\nNNK({ncol(mat_nnk)}) vs untreated({ncol(mat_untreated)})"),
+    subtitle = str_glue("Top {TOP_N_BAR} by |NES| among padj < {padj_cutoff} and |NES| >= {NES_cutoff}"),
+    x = "NES",
+    y = NULL
+  ) +
+  scale_x_continuous(limits = c(-6, 6), breaks = seq(-6, 6, 3)) +
+  theme(axis.text.y = element_text(size = 11),
+        aspect.ratio = 1,
+        legend.position = "none")
+p_hallmark_bar_top15
+ggsave(str_glue("{outdir_pdf}/GSEA_Hallmark_NES_barplot_NNK_vs_untreated_top15.pdf"), plot = p_hallmark_bar_top15, width = 8, height = 8)
+
+stats <- sort(genevec_stats_NNKvsCtrl, decreasing = TRUE)
+
+sig_up_pathways <- df_hallmark_NNKvsCtrl %>%
+  filter(padj < padj_cutoff & NES >= NES_cutoff) %>%
+  arrange(desc(abs(NES))) %>%
+  pull(pathway)
+ls_p_up <- vector("list", length(sig_up_pathways))
+for (i in seq_along(sig_up_pathways)) {
+  ls_p_up[[i]] <- MakeEnrichmentPlot(sig_up_pathways[i], df_hallmark_NNKvsCtrl, stats, ls_hallmark_mm)
+}
+
+sig_down_pathways <- df_hallmark_NNKvsCtrl %>%
+  filter(padj < padj_cutoff & NES <= -NES_cutoff) %>%
+  arrange(desc(abs(NES))) %>%
+  pull(pathway)
+ls_p_down <- vector("list", length(sig_down_pathways))
+for (i in seq_along(sig_down_pathways)) {
+  ls_p_down[[i]] <- MakeEnrichmentPlot(sig_down_pathways[i], df_hallmark_NNKvsCtrl, stats, ls_hallmark_mm)
+}
+
+if (length(ls_p_up) > 0) {
+  pdf(str_glue("{outdir_pdf}/GSEA_Hallmark_enrichmentplots_NNK_vs_untreated_up.pdf"), width = 10, height = 10)
+  print(wrap_plots(ls_p_up, ncol = 3))
+  dev.off()
+}
+
+if (length(ls_p_down) > 0) {
+  pdf(str_glue("{outdir_pdf}/GSEA_Hallmark_enrichmentplots_NNK_vs_untreated_down.pdf"), width = 20, height = 10)
+  print(wrap_plots(ls_p_down, ncol = 6))
+  dev.off()
+}
+
+select_pathways <- c(
+  "HALLMARK_E2F_TARGETS",
+  "HALLMARK_G2M_CHECKPOINT",
+  "HALLMARK_INFLAMMATORY_RESPONSE",
+  "HALLMARK_MYC_TARGETS_V1",
+  "HALLMARK_MYC_TARGETS_V2",
+  "HALLMARK_ALLOGRAFT_REJECTION",
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+  "HALLMARK_INTERFERON_GAMMA_RESPONSE"
+)
+stopifnot(all(select_pathways %in% df_hallmark_NNKvsCtrl$pathway))
+
+ls_p_select <- vector("list", length(select_pathways))
+for (i in seq_along(select_pathways)) {
+  ls_p_select[[i]] <- MakeEnrichmentPlot(select_pathways[i], df_hallmark_NNKvsCtrl, stats, ls_hallmark_mm)
+}
+
+pdf(str_glue("{outdir_pdf}/GSEA_Hallmark_enrichmentplots_NNK_vs_untreated_select.pdf"), width = 10, height = 10)
+print(wrap_plots(ls_p_select, ncol = 3))
+dev.off()
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

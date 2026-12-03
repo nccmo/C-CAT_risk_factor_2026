@@ -1,0 +1,103 @@
+---
+title: "Fusion validation"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+```
+
+```{r source}
+source("R/colors.R")
+source("R/validation_functions.R")
+```
+
+```{r make directory}
+outdir_table <- "result/table/DNAseq"
+outdir_pdf <- "result/pdf/DNAseq"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r validation_candidates}
+df_sig_fusion <- read_tsv("../v8_submission/result/table/analysis/fusion/driver_fusion_enrichment_multivariate.tsv") %>%
+    mutate(is_sig_label = case_when(
+        qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage >= 2^0.5 ~ "ever",
+        qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage < 1/2^0.5 ~ "never",
+        TRUE ~ "not_sig"
+    )) %>%
+    filter(is_sig_label != "not_sig") %>%
+    mutate(mutfrac = (num_samples_alt_ever + num_samples_alt_never) /
+               (num_samples_alt_ever + num_samples_wt_ever + num_samples_alt_never + num_samples_wt_never)) %>%
+    arrange(is_sig_label, cancertype, desc(mutfrac))
+write_tsv(df_sig_fusion, str_glue("{outdir_table}/fusion_validation_all.tsv"))
+```
+
+```{r LUAD_Campbell}
+df_cases_LUAD_Campbell <- read_csv("result/table/data_preparation/Campbell_NSCLC/merged_patient_data_after_filterings.csv") %>%
+    filter(ONCOTREE_CODE == "LUAD") %>%
+    filter(RNAseq_avail == TRUE) %>%
+    mutate(Tumor_Sample_Barcode = Patient_Barcode)
+df_campbell_s21 <- readxl::read_excel("ref/Campbell_NatGenet_2016/41588_2016_BFng3564_MOESM294_ESM.xlsx",
+                                       sheet = "Table_S21-Fusions", skip = 2)
+genes_LUAD_Campbell <- df_sig_fusion %>% filter(cancertype == "LUAD") %>% pull(gene) %>% unique()
+df_res_LUAD_Campbell <- bind_rows(EmptyValidationResults(), map_dfr(genes_LUAD_Campbell, function(gene_symbol) {
+    alt_cases <- df_campbell_s21 %>%
+        filter(Gene_A == gene_symbol | Gene_B == gene_symbol) %>%
+        pull(SampleID) %>%
+        str_sub(1, 12) %>% unique()
+    PerformFisherAlteration(df_cases_LUAD_Campbell, alt_cases, gene_symbol, "LUAD")
+}))
+
+write_tsv(df_res_LUAD_Campbell, str_glue("{outdir_table}/LUAD_fusion_validation_fisher.tsv"))
+ls_plots_LUAD_Campbell <- PlotValidation(df_res_LUAD_Campbell, low_frequency_limit = 0.1)
+if (length(ls_plots_LUAD_Campbell) > 0) {
+    p_LUAD_Campbell <- wrap_plots(ls_plots_LUAD_Campbell, ncol = min(5, length(ls_plots_LUAD_Campbell)))
+    ggsave(str_glue("{outdir_pdf}/LUAD_fusion_validation.pdf"), p_LUAD_Campbell,
+           width = 4 * min(5, length(ls_plots_LUAD_Campbell)),
+           height = 5 * ceiling(length(ls_plots_LUAD_Campbell) / 5), limitsize = FALSE)
+    p_LUAD_Campbell
+} else {
+    message("LUAD_Campbell: no eligible significant candidates.")
+}
+```
+
+```{r combine_results}
+df_res <- df_sig_fusion %>%
+    transmute(cancertype, gene_symbol = gene) %>% distinct() %>%
+    left_join(df_res_LUAD_Campbell, by = c("cancertype", "gene_symbol")) %>%
+    rename(gene = gene_symbol, ever_wt_num = n_wt_ever, ever_mut_num = n_alt_ever,
+           never_wt_num = n_wt_never, never_mut_num = n_alt_never,
+           fisher_p = p_fisher, fisher_or = OR_fisher)
+df_res %>% write_tsv(str_glue("{outdir_table}/fusion_validation_all_fisher_results.tsv"))
+df_res %>% 
+    mutate(type_of_alteration = "Fusion") %>%
+    mutate(reference = ".") %>% 
+    mutate(name_of_cohorts = ".") %>% 
+    mutate(total_never = never_wt_num + never_mut_num) %>%
+    mutate(total_ever = ever_wt_num + ever_mut_num) %>%
+    mutate(prop_alt_never = never_mut_num / total_never) %>%
+    mutate(prop_alt_ever = ever_mut_num / total_ever) %>%
+    dplyr::select(cancertype, gene, type_of_alteration, reference, name_of_cohorts,
+                   total_never, never_mut_num, 
+                   total_ever, ever_mut_num,
+                   fisher_p, fisher_or) %>%
+    write_tsv(str_glue("{outdir_table}/fusion_validation_all_fisher_results_for_supplementary_table.tsv"))
+
+df_res_LUAD_Campbell %>%
+    mutate(cohort = "Campbell") %>%
+    write_tsv(str_glue("{outdir_table}/fusion_validation_all_cohorts.tsv"))
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

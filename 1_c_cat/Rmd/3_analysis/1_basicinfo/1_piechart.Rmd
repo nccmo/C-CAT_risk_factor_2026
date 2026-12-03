@@ -1,0 +1,143 @@
+---
+title: "Pie Chart"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(readxl)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/basicinfo"
+outdir_pdf <- "result/pdf/analysis/basicinfo"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read data}
+df_organ_colors <- tibble(
+    ONCOTREE_Level1 = names(organ_colors),
+    Level1_color =  unname(organ_colors)
+)
+df_cancertype_colors <- tibble(
+    OncoTree_CODE_Final_narrow = names(cancertype_colors),
+    Wide_color = unname(cancertype_colors)
+)
+
+df_cohort_patients <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = c("", "NA")) %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+table(df_cohort_patients$cancertype_CCAT, useNA = "ifany") %>% sort(decreasing = TRUE)
+```
+
+```{r inner circle}
+df_level1_freq <- df_cohort_patients %>%
+  mutate(ONCOTREE_Level1 = if_else(ONCOTREE_Level1 %in% names(organ_colors), ONCOTREE_Level1, "OTHERS")) %>% 
+  group_by(ONCOTREE_Level1) %>% 
+  tally() %>%
+  ungroup() %>%
+  left_join(df_organ_colors, by = "ONCOTREE_Level1") %>% 
+  mutate(ONCOTREE_Level1 = factor(ONCOTREE_Level1, levels = unique(df_organ_colors$ONCOTREE_Level1))) %>% 
+  arrange(ONCOTREE_Level1) %>% 
+  mutate(freq = n / sum(n)) %>% 
+  mutate(freq_max = cumsum(freq)) %>%
+  mutate(freq_min = lag(freq_max, default = 0)) %>% 
+  mutate(freq_min = if_else(is.na(freq_min), 0, freq_min)) %>% 
+  mutate(freq_cumsum = lag(freq_max, default = 0))
+
+print(df_level1_freq)
+```
+
+```{r outer circle}
+df_narrow_freq <- df_cohort_patients %>% 
+  mutate(is_major = if_else(is.na(cancertype_CCAT), "FALSE", "TRUE")) %>%
+  mutate(ONCOTREE_Level1 = if_else(ONCOTREE_Level1 %in% names(organ_colors), ONCOTREE_Level1, "OTHERS")) %>% 
+  group_by(ONCOTREE_Level1, cancertype_CCAT) %>% 
+  summarize(num_major = sum(is_major == "TRUE"), n = n()) %>%
+  ungroup() %>%
+  left_join(df_cancertype_colors, by = c("cancertype_CCAT" = "OncoTree_CODE_Final_narrow")) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT,
+                                           levels = c(names(cancertype_colors), "OTHERS"))) %>% 
+  arrange(cancertype_CCAT) %>% 
+  mutate(ONCOTREE_Level1 = factor(ONCOTREE_Level1, levels = unique(df_level1_freq$ONCOTREE_Level1))) %>% 
+  arrange(ONCOTREE_Level1) %>% 
+  mutate(Wide_color = if_else(is.na(Wide_color), "white", Wide_color)) %>% 
+  mutate(freq_major = num_major / sum(n)) %>% 
+  dplyr::select(-n)
+print(df_narrow_freq)
+
+df_cancertype_sector_positions <- df_narrow_freq %>% 
+  left_join(df_level1_freq, by = "ONCOTREE_Level1") %>% 
+  group_by(ONCOTREE_Level1) %>% 
+  mutate(num_cancertypes = length(unique(cancertype_CCAT))) %>%
+  mutate(freq_in_level1 = cumsum(freq_major)) %>%
+  mutate(freq_nohyper_min = lag(freq_in_level1, default = 0)) %>% 
+  ungroup() %>%
+  mutate(freq_min = freq_cumsum + freq_nohyper_min) %>%
+  mutate(freq_max = freq_cumsum + freq_in_level1) %>%
+  dplyr::select(ONCOTREE_Level1, cancertype_CCAT, freq_min, freq_max, Wide_color) %>% 
+  filter(!is.na(cancertype_CCAT))
+print(df_cancertype_sector_positions)
+```
+
+```{r double circle}
+ggplot() +
+  geom_rect(data = df_level1_freq, aes(xmin = 0.8, xmax = 1, ymin = freq_min, ymax = freq_max, fill = ONCOTREE_Level1), color = "black", stat = "identity") +
+  geom_rect(data = df_cancertype_sector_positions, aes(xmin = 1, xmax = 1.3, ymin = freq_min, ymax = freq_max, fill = cancertype_CCAT), color = "black", stat = "identity") +
+  coord_polar(theta="y") +
+  xlim(c(0, 2)) +
+  scale_fill_manual(name = "Cancer type",
+                    values = c(organ_colors, cancertype_colors)) +
+  theme(axis.title = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        axis.text = element_blank(),
+        legend.text = element_text(size = 12)) +
+  theme(legend.position = "right") +
+  ggtitle(str_glue("C-CAT cancer types (n={nrow(df_cohort_patients)})"))
+
+ggsave(str_glue("{outdir_pdf}/piechart_cancertype_overview.pdf"), width = 10, height = 6)
+```
+
+```{r make table}
+df_oncotree <- read_xlsx("ref/Oncotree_tumor_types_with_modifications.xlsx")
+cancer_raw <- c(df_oncotree$level_2, df_oncotree$level_3, df_oncotree$level_4) %>% unique() %>% na.omit() %>% as.character()
+
+str_extract(cancer_raw, "(?<=\\()[^)]+(?=\\))") %>% head
+str_remove(cancer_raw, "\\s*\\(.*") %>% head
+df_cancer_raw <- tibble(
+  cancertype0 = str_remove(cancer_raw, "\\s*\\(.*"),
+  cancertype = str_extract(cancer_raw, "(?<=\\()[^)]+(?=\\))")
+)
+
+setdiff(names(cancertype_colors), df_cancer_raw$cancertype)
+
+df_cancertype_sample_counts <- df_cohort_patients %>% 
+  filter(!is.na(cancertype_CCAT)) %>%
+  count(cancertype_CCAT)  %>% 
+  arrange(-n) %>%
+  left_join(df_cancer_raw, by = c("cancertype_CCAT" = "cancertype")) %>%
+  dplyr::select(cancertype0, cancertype_CCAT, n) %>%
+  mutate(cancertype0 = if_else(is.na(cancertype0), cancertype_CCAT, cancertype0)) 
+print(df_cancertype_sample_counts)
+
+df_cancertype_sample_counts %>%
+  write_tsv(str_glue("{outdir_table}/cancertype_counts_major.tsv"))
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

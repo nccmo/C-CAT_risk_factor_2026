@@ -1,0 +1,202 @@
+---
+title: "Prognosis"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(readxl)
+library(lubridate)
+```
+
+```{r source}
+source("R/utils.R", local = TRUE)
+```
+
+```{r read in merged data, warning=TRUE, message=FALSE}
+merged_data <- read_csv("result/table/data_preparation/merged/merged_patient_data.csv", na = "", guess_max = 50000)
+merged_data
+```
+
+```{r preparation}
+organ_names <- list.files("../../../ccat_data/ver20251219/",
+                          full.names = FALSE, recursive = FALSE)
+organ_names <- setdiff(organ_names, "md5sum.txt")
+organ_names[1:3]
+
+case_colnames_df <- read_xlsx("data/colnames_ver202512.xlsx", "case") %>%
+  filter(Prognosis_columns == "TRUE")
+head(case_colnames_df)
+
+case_cols <- case_colnames_df
+case_cols["coltypes"][case_cols["coltypes"] == "character"] <- "c"
+case_cols["coltypes"][case_cols["coltypes"] == "numeric"] <- "n"
+case_cols["coltypes"][case_cols["coltypes"] == "logical"] <- "l"
+case_cols["coltypes"][case_cols["coltypes"] == "date"] <- "D"
+case_cols_collapsed <- paste(case_cols$coltypes, collapse = "")
+```
+
+```{r prognosis data, warning=TRUE, message=FALSE}
+prognosis_data <- list()
+for (organ in organ_names) {
+  organ_prognosis_data <- read_csv(paste0("result/table/data_preparation/case/", organ, "/prognosis_data.csv"),
+                                        col_types = case_cols_collapsed)
+  prognosis_data[[organ]] <- organ_prognosis_data
+}
+prognosis_data <- bind_rows(prognosis_data)
+```
+
+```{r preliminary evaluation, warning=TRUE, message=FALSE}
+tmp <- prognosis_data %>%
+  mutate(Final_survival_date = if_else(!is.na(Death_date), Death_date, Last_survival_confirmation_date)) %>% 
+  group_by(Tumor_Sample_Barcode) %>%
+  summarise(
+    Final_survival_date = if (all(is.na(Final_survival_date))) {
+      as.Date(NA)
+    } else {
+      max(Final_survival_date, na.rm = TRUE)
+    },
+    .groups = "drop"
+  ) %>% 
+  mutate(barcode = paste(Tumor_Sample_Barcode, Final_survival_date))
+
+final_date_not_equal_death_date_samples <- prognosis_data %>% 
+  mutate(Final_survival_date = if_else(!is.na(Death_date), Death_date, Last_survival_confirmation_date)) %>% 
+  mutate(barcode = paste(Tumor_Sample_Barcode, Final_survival_date)) %>% 
+  filter(!barcode %in% tmp$barcode) %>% 
+  filter(!is.na(Death_date))
+
+prognosis_data %>% 
+  filter(Tumor_Sample_Barcode %in% final_date_not_equal_death_date_samples$Tumor_Sample_Barcode) %>% 
+  arrange(Tumor_Sample_Barcode)
+
+multiple_death_date_data <- prognosis_data %>% 
+  dplyr::select(-Cause_of_death, -Cause_of_death_name) %>%
+  unique() %>% 
+  filter(!is.na(Death_date)) %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  filter(n > 1)
+
+prognosis_data %>% 
+  filter(!is.na(Death_date)) %>% 
+  filter(Tumor_Sample_Barcode %in% multiple_death_date_data$Tumor_Sample_Barcode) %>% 
+  arrange(Tumor_Sample_Barcode)
+```
+
+```{r data curation}
+prognosis_data2 <- prognosis_data %>% 
+  filter(!Tumor_Sample_Barcode %in% multiple_death_date_data$Tumor_Sample_Barcode) 
+
+prognosis_data_with_death_date_information <- prognosis_data2 %>% 
+  filter(!is.na(Death_date)) %>%
+  dplyr::rename(Final_survival_date = Death_date)
+
+prognosis_data_with_death_date_information %>% 
+  count(Outcome_name)
+
+multiple_death_cause_data <- prognosis_data_with_death_date_information %>% 
+  dplyr::select(-Outcome_name, -Final_survival_date) %>%
+  unique() %>% 
+  filter(!is.na(Cause_of_death)) %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  filter(n > 1)
+
+prognosis_data3 <- prognosis_data_with_death_date_information %>% 
+  mutate(Cause_of_death = if_else(Tumor_Sample_Barcode %in% multiple_death_cause_data$Tumor_Sample_Barcode, NA_integer_, Cause_of_death),
+         Cause_of_death_name = if_else(Tumor_Sample_Barcode %in% multiple_death_cause_data$Tumor_Sample_Barcode, NA_character_, Cause_of_death_name))
+
+prognosis_data_with_death_date_information <- prognosis_data3 %>% 
+  mutate(Outcome_name = "Death") %>% 
+  unique() %>% 
+  group_by(Tumor_Sample_Barcode) %>%
+  summarize(
+    Outcome_name = unique(Outcome_name, na.rm = TRUE),
+    Cause_of_death = unique(Cause_of_death, na.rm = TRUE),
+    Cause_of_death_name = unique(Cause_of_death_name, na.rm = TRUE),
+    Final_survival_date = unique(Final_survival_date, na.rm = TRUE)
+    ) %>% 
+  ungroup() %>% 
+  dplyr::select(Tumor_Sample_Barcode, Outcome_name, Cause_of_death, Cause_of_death_name, Final_survival_date)
+
+prognosis_data_without_death_date_information <- prognosis_data2 %>% 
+  filter(!Tumor_Sample_Barcode %in% prognosis_data_with_death_date_information$Tumor_Sample_Barcode) %>% 
+  filter(!is.na(Last_survival_confirmation_date)) %>%
+  group_by(Tumor_Sample_Barcode) %>%
+  summarise(Final_survival_date = max(Last_survival_confirmation_date, na.rm = TRUE),
+            Cause_of_death = NA_integer_,
+            Cause_of_death_name = NA_character_) %>%
+  ungroup() %>% 
+  mutate(Outcome_name = "Censored")
+```
+
+```{r final curation}
+prognosis_data_final <- bind_rows(prognosis_data_with_death_date_information,
+                                  prognosis_data_without_death_date_information)
+
+prognosis_data_final
+
+prognosis_data_final %>% 
+  count(Outcome_name)
+
+prognosis_data_final %>% 
+  count(Cause_of_death_name)
+
+prognosis_data_final %>% 
+  count(Cause_of_death)
+
+prognosis_data_final %>% 
+  count(Final_survival_date)
+
+prognosis_data_final %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  filter(n >= 2)
+
+prognosis_data %>% 
+  filter(!Tumor_Sample_Barcode %in% prognosis_data_final$Tumor_Sample_Barcode)
+```
+
+```{r left join prognosis data}
+merged_data2 <- merged_data %>% 
+  left_join2(prognosis_data_final)
+table(merged_data2$Outcome_name, useNA = "ifany")
+
+merged_data3 <- merged_data2 %>% 
+  mutate(OS_time_from_CGP = time_length(Final_survival_date - Registration_date, "years"),
+         OS = case_when(Outcome_name == "Death" ~ 1,
+                        Outcome_name == "Censored" ~ 0,
+                        TRUE ~ NA_real_))
+table(merged_data3$OS, useNA = "ifany")
+summary(merged_data3$OS_time_from_CGP)
+
+is_negative_os_time <- !is.na(merged_data3$OS_time_from_CGP) &
+  merged_data3$OS_time_from_CGP < 0
+
+merged_data4 <- merged_data3 %>% 
+  mutate(
+    OS               = if_else(is_negative_os_time, NA_real_, OS),
+    OS_time_from_CGP = if_else(is_negative_os_time, NA_real_, OS_time_from_CGP)
+  )
+
+message(str_glue(
+  "Cases with negative OS_time_from_CGP set to NA (both OS and OS_time_from_CGP): {sum(is_negative_os_time)}"
+))
+
+stopifnot(all(is.na(merged_data4$OS) == is.na(merged_data4$OS_time_from_CGP)))
+```
+
+```{r save}
+prognosis_data_final %>% 
+  write_excel_csv("result/table/data_preparation/merged/prognosis_data.csv", na = "")
+merged_data4 %>% 
+  write_excel_csv("result/table/data_preparation/merged/merged_patient_data2.csv", na = "")
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

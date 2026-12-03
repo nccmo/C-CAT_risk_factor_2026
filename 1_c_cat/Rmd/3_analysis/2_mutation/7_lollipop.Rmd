@@ -1,0 +1,189 @@
+---
+title: "Draw lollipop"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(logging)
+```
+
+```{r source}
+source("R/lollipop.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/mutation"
+outdir_pdf <- "result/pdf/analysis/mutation/lollipop"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz") %>% 
+    mutate(nucleotide_change = str_glue("{Ref}>{Alt}")) %>% 
+    mutate(vep_pos = as.numeric(str_extract(vep_HGVSp_Short, "[0-9]+")))
+
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "", guess_max = 50000) %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+all_cancertypes <- sort(unique(patient_data$cancertype_CCAT))
+all_cancertypes_fct <- factor(all_cancertypes, levels = all_cancertypes)
+```
+
+```{r read in refseq data}
+df_refgene <- read_tsv("ref/refGene.txt",
+                       col_names = c(
+                         "bin", "name", "chrom", "strand", "txStart", "txEnd",
+                         "cdsStart", "cdsEnd", "exonCount", "exonStarts", "exonEnds",
+                         "score", "name2", "cdsStartStat", "cdsEndStat", "exonFrames"),
+                       col_types = cols(
+                         "exonStarts" = col_character(),
+                         "exonEnds" = col_character())
+) %>% as.data.frame()
+
+df_refgene_cmpl <- df_refgene %>% 
+  filter(chrom %in% str_c("chr", c(1:22, "X", "Y"))) %>% 
+  filter(cdsStartStat == "cmpl" & cdsEndStat == "cmpl")
+```
+
+```{r lollipop function}
+SelectMutations <- function(target_cancertype, target_gene, smoking_status) {
+  if (smoking_status == "Ever") {
+    df_tmp <- patient_data %>%
+      filter(smoking_group == "Ever")
+  } else if (smoking_status == "Never") {
+    df_tmp <- patient_data %>%
+      filter(smoking_group == "Never")
+  } else if (smoking_status == "All") {
+    df_tmp <- patient_data
+  } else {
+    stop("Error: smoking_status should be Ever, Never, or All")
+  }
+
+  samples <- df_tmp %>%
+    filter(cancertype_CCAT == target_cancertype) %>%
+    pull(Tumor_Sample_Barcode)
+
+  mutation_data %>%
+    filter(Tumor_Sample_Barcode %in% samples) %>%
+    filter(Marker == target_gene) %>%
+    arrange(vep_pos)
+}
+
+CancertypeFilenameLabel <- function(target_cancertype) {
+  out <- str_replace_all(target_cancertype, " ", "_")
+  str_replace(out, "/", "_")
+}
+
+DrawLollipop <- function(target_cancertype, target_gene, smoking_status) {
+  df_domain <- read_tsv(str_glue("data/domainlist/{target_gene}.txt"))
+  RefSeq_id <- df_domain$Domain_Name[1]
+
+  df_this_gene <- df_refgene_cmpl %>%
+    filter(name2 == target_gene) %>%
+    filter(name == RefSeq_id)
+
+  df_exon_structure <- create_exonstructure(df_this_gene)
+
+  df_filt_mut <- SelectMutations(target_cancertype, target_gene, smoking_status)
+
+  loginfo(str_glue("N of mut samples: {length(unique(df_filt_mut$Tumor_Sample_Barcode))}"))
+
+  cancertype_filename_label <- CancertypeFilenameLabel(target_cancertype)
+
+  write_lolliplot(target_gene,
+                  df_filt_mut,
+                  df_exon_structure,
+                  RefSeq_id,
+                  str_glue("{target_gene} {target_cancertype} ({smoking_status})"),
+                  str_glue("{outdir_pdf}/{target_gene}_{cancertype_filename_label}_{RefSeq_id}_{smoking_status}_lollipop.pdf"))
+
+}
+
+DrawLollipopMirror <- function(target_cancertype, target_gene,
+                               status_top = "Never", status_bottom = "Ever",
+                               show_exon = FALSE, pdf_suffix = "", ...) {
+  df_domain <- read_tsv(str_glue("data/domainlist/{target_gene}.txt"))
+  RefSeq_id <- df_domain$Domain_Name[1]
+
+  df_exon_structure <- NULL
+  if (show_exon) {
+    df_this_gene <- df_refgene_cmpl %>%
+      filter(name2 == target_gene) %>%
+      filter(name == RefSeq_id)
+    df_exon_structure <- create_exonstructure(df_this_gene)
+  }
+
+  df_top <- SelectMutations(target_cancertype, target_gene, status_top)
+  df_bottom <- SelectMutations(target_cancertype, target_gene, status_bottom)
+
+  loginfo(str_glue(
+    "N of mut samples: {status_top} = {length(unique(df_top$Tumor_Sample_Barcode))}, ",
+    "{status_bottom} = {length(unique(df_bottom$Tumor_Sample_Barcode))}"
+  ))
+
+  cancertype_filename_label <- CancertypeFilenameLabel(target_cancertype)
+
+  write_lolliplot_mirror(
+    gene = target_gene,
+    dataset_top = df_top,
+    dataset_bottom = df_bottom,
+    refseq_id = RefSeq_id,
+    pdf_name = as.character(str_glue(
+      "{outdir_pdf}/{target_gene}_{cancertype_filename_label}_{RefSeq_id}_",
+      "{status_top}_vs_{status_bottom}_lollipop_mirror{pdf_suffix}.pdf"
+    )),
+    label_top = as.character(str_glue("{status_top} smokers in {target_cancertype}")),
+    label_bottom = as.character(str_glue("{status_bottom} smokers in {target_cancertype}")),
+    exon_structure = df_exon_structure,
+    show_exon = show_exon,
+    ...
+  )
+}
+```
+
+```{r draw lollipop}
+lollipop_targets <- tibble::tribble(
+  ~cancertype, ~gene,
+  "PAAD",      "RNF43",
+  "LUAD",      "ALK",
+  "LUAD",      "EPHA3",
+  "LUAD",      "KMT2A",
+  "LUAD",      "CREBBP",
+  "LUAD",      "CDKN2A",
+  "LUAD",      "NOTCH1",
+  "LUAD",      "KMT2D",
+  "LUAD",      "ATM",
+  "LUAD",      "ARID1A",
+  "GAC",       "TGFBR2"
+)
+
+for (i in seq_len(nrow(lollipop_targets))) {
+  intr_cancertype <- lollipop_targets$cancertype[i]
+  intr_gene <- lollipop_targets$gene[i]
+
+  for (intr_smoking in c("All", "Ever", "Never")) {
+    DrawLollipop(intr_cancertype, intr_gene, intr_smoking)
+  }
+
+  DrawLollipopMirror(intr_cancertype, intr_gene,
+                     status_top = "Never", status_bottom = "Ever")
+}
+
+DrawLollipopMirror("PAAD", "RNF43",
+                   status_top = "Never", status_bottom = "Ever",
+                   x_shrink = 0.75, keep_all_x_ticks = TRUE, pdf_suffix = "_x75")
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

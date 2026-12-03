@@ -1,0 +1,96 @@
+---
+title: "RCAST GAC Sample Smoking Annotation and SNV Data Preparation"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(rtracklayer)
+library(GenomicRanges)
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/data_preparation/RCAST_GAC")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in mutation file}
+df_mut_hyper <- read_tsv("../../data/RCAST_GAC/mutation/RCAST_hyper_non-silent.txt")
+df_mut_nonhyper <- read_tsv("../../data/RCAST_GAC/mutation/RCAST_non-hyper_non-silent.txt")
+unique(df_mut_hyper$Sample)
+unique(df_mut_nonhyper$Sample)
+
+df_mut <- bind_rows(df_mut_hyper, df_mut_nonhyper)
+glimpse(df_mut)
+
+df_mut2 <- df_mut %>% 
+  separate_wider_delim(
+    Mutation,
+    delim = ">",
+    names = c("Ref", "Alt")
+  ) %>% 
+  mutate(Chrom = Chr, 
+         Pos = Start) %>% 
+  filter(!Chrom %in% c("Y", "MT")) %>% 
+  mutate(Tumor_Sample_Barcode = Sample) %>% 
+  dplyr::select(Chrom, Pos, Ref, Alt, Tumor_Sample_Barcode) 
+glimpse(df_mut2)
+table(df_mut2$Chrom)
+```
+
+```{r GRCh38 conversion}
+gr_mut <- df_mut2 %>% 
+  mutate(start = Pos,
+         end = Pos) %>%
+  dplyr::select(Chrom, start, end, Ref, Alt, Tumor_Sample_Barcode) %>%
+  mutate(Chrom = str_glue("chr{Chrom}")) %>%
+  makeGRangesFromDataFrame(keep.extra.columns = TRUE) 
+chain <- import.chain("ref/liftover/hg19ToHg38.over.chain")
+gr_mut38 <- unlist(liftOver(gr_mut, chain))
+df_mut38 <- as.data.frame(gr_mut38) %>%
+  dplyr::rename(Chrom = seqnames, Pos = start) %>% 
+  mutate(Chrom = str_replace(Chrom, "chr", "")) %>%
+  filter(!Chrom %in% c("Y", "MT")) %>% 
+  as_tibble()
+
+df_mut38 %>% 
+  write_tsv(str_glue("{outdir_table}/RCAST_GAC_mutation_annot.GRCh38.tsv"))
+
+df_mut_annot <- df_mut38 %>% 
+  dplyr::select(Chrom:Alt) %>% 
+  mutate(MUTKEY = str_glue("ANNOVARINFO={Chrom}_{Pos}_{Ref}_{Alt}")) %>% 
+  distinct %>% 
+  transmute(`#CHROM` = Chrom,
+            POS = Pos,
+            ID = ".",
+            REF = Ref,
+            ALT = Alt,
+            QUAL = ".",
+            FILTER = ".",
+            INFO = MUTKEY)
+
+outfile <- str_glue("{outdir_table}/RCAST_GAC_mutation_annot_for_annovar.vcf")
+
+vcf_header <- c(
+  "##fileformat=VCFv4.2",
+  '##FILTER=<ID=PASS,Description="All filters passed">',
+  '##INFO=<ID=ANNOVARINFO,Number=1,Type=String,Description="Annotation information">',
+  paste0("##contig=<ID=", c(1:22, "X"), ">")
+)
+
+writeLines(vcf_header, outfile)
+df_mut_annot %>%
+  write_tsv(outfile, append = TRUE, col_names = TRUE)
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

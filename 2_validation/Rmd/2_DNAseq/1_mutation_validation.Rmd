@@ -1,0 +1,283 @@
+---
+title: "Mutation validation"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+```
+
+```{r source}
+source("R/colors.R")
+source("R/validation_functions.R")
+```
+
+```{r make directory}
+outdir_table <- "result/table/DNAseq"
+outdir_pdf <- "result/pdf/DNAseq"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r validation_candidates}
+df_sig_mut <- read_tsv("../v8_submission/result/table/analysis/mutation/driver_mutation_enrichment_multivariate.tsv") %>% 
+  mutate(is_sig_label = case_when(
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage >= 2^(1/2) ~ "ever",
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage < 1/2^(1/2) ~ "never",
+    TRUE ~ "not_sig"
+  )) %>%
+  filter(is_sig_label != "not_sig") %>%
+  mutate(mutfrac = (num_samples_alt_ever + num_samples_alt_never) / (num_samples_alt_ever + num_samples_wt_ever + num_samples_alt_never + num_samples_wt_never)) %>%
+  mutate(cancertype = factor(cancertype, levels = c("LUAD", "LUSC", "LNET",  "PAAD", "CUP", "GAC", "SACA", "ESCC", "COAD", "APAD", "SBC", "CESC"))) %>%
+  arrange(is_sig_label, cancertype, -mutfrac)
+
+df_sig_mut %>% 
+    write_tsv(str_glue("{outdir_table}/Mutation_validation_all.tsv"))
+```
+
+```{r LUAD}
+df_Campbell_NSCLC <- read_tsv("result/table/data_preparation/Campbell_NSCLC/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz")
+df_Campbell_NSCLC_cases <- read_csv("result/table/data_preparation/Campbell_NSCLC/merged_patient_data_after_filterings.csv")
+df_Campbell_LUAD_cases <- df_Campbell_NSCLC_cases %>% 
+    filter(ONCOTREE_CODE == "LUAD")
+
+genes_LUAD <- df_sig_mut %>%
+    filter(cancertype == "LUAD") %>%
+    pull(Gene) %>%
+    unique()
+
+df_res_LUAD <- map_dfr(genes_LUAD, function(gene_symbol) {
+    PerformFisher(df_Campbell_LUAD_cases, df_Campbell_NSCLC, gene_symbol, "LUAD")
+})
+
+ls_plots_LUAD <- PlotValidation(df_res_LUAD)
+if (length(ls_plots_LUAD) > 0) {
+    p_LUAD <- wrap_plots(ls_plots_LUAD, ncol = min(5, length(ls_plots_LUAD)))
+    write_tsv(df_res_LUAD, str_glue("{outdir_table}/LUAD_mutation_validation_fisher.tsv"))
+    ggsave(str_glue("{outdir_pdf}/LUAD_mutation_validation.pdf"), p_LUAD,
+           width = 4 * min(5, length(ls_plots_LUAD)),
+           height = 5 * ceiling(length(ls_plots_LUAD) / 5), limitsize = FALSE)
+    ls_plots_LUAD
+} else {
+    message("LUAD: no eligible significant candidates.")
+}
+```
+
+```{r LUSC}
+df_Campbell_LUSC_cases <- df_Campbell_NSCLC_cases %>% 
+    filter(ONCOTREE_CODE == "LUSC")
+
+genes_LUSC <- df_sig_mut %>%
+    filter(cancertype == "LUSC") %>%
+    pull(Gene) %>%
+    unique()
+
+df_res_LUSC <- map_dfr(genes_LUSC, function(gene_symbol) {
+    PerformFisher(df_Campbell_LUSC_cases, df_Campbell_NSCLC, gene_symbol, "LUSC")
+})
+
+ls_plots_LUSC <- PlotValidation(df_res_LUSC)
+if (length(ls_plots_LUSC) > 0) {
+    p_LUSC <- wrap_plots(ls_plots_LUSC, ncol = min(5, length(ls_plots_LUSC)))
+    write_tsv(df_res_LUSC, str_glue("{outdir_table}/LUSC_mutation_validation_fisher.tsv"))
+    ggsave(str_glue("{outdir_pdf}/LUSC_mutation_validation.pdf"), p_LUSC,
+           width = 4 * min(5, length(ls_plots_LUSC)),
+           height = 5 * ceiling(length(ls_plots_LUSC) / 5), limitsize = FALSE)
+    ls_plots_LUSC
+} else {
+    message("LUSC: no eligible significant candidates.")
+}
+```
+
+```{r PAAD}
+df_Bailey_PAAD <- read_tsv("result/table/data_preparation/Bailey_PAAD/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz")
+df_Bailey_PAAD_cases <- read_csv("result/table/data_preparation/Bailey_PAAD/merged_patient_data_after_filterings.csv")
+df_TCGA_PAAD <- read_tsv("result/table/data_preparation/TCGA_PAAD/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz")
+df_TCGA_PAAD_cases <- read_csv("result/table/data_preparation/TCGA_PAAD/merged_patient_data_after_filterings.csv")
+df_PAAD_combined <- bind_rows(
+    df_Bailey_PAAD %>% mutate(dataset = "Bailey"),
+    df_TCGA_PAAD %>% mutate(dataset = "TCGA")
+)
+df_PAAD_cases_combined <- bind_rows(
+    df_Bailey_PAAD_cases %>% mutate(dataset = "Bailey"),
+    df_TCGA_PAAD_cases %>% mutate(dataset = "TCGA")
+)
+
+genes_PAAD <- df_sig_mut %>%
+    filter(cancertype == "PAAD") %>%
+    pull(Gene) %>%
+    unique()
+
+df_res_PAAD <- map_dfr(genes_PAAD, function(gene_symbol) {
+    PerformFisher(df_PAAD_cases_combined, df_PAAD_combined, gene_symbol, "PAAD")
+})
+
+ls_plots_PAAD <- PlotValidation(df_res_PAAD)
+if (length(ls_plots_PAAD) > 0) {
+    p_PAAD <- wrap_plots(ls_plots_PAAD, ncol = min(5, length(ls_plots_PAAD)))
+    write_tsv(df_res_PAAD, str_glue("{outdir_table}/PAAD_mutation_validation_fisher.tsv"))
+    ggsave(str_glue("{outdir_pdf}/PAAD_mutation_validation.pdf"), p_PAAD,
+           width = 4 * min(5, length(ls_plots_PAAD)),
+           height = 5 * ceiling(length(ls_plots_PAAD) / 5), limitsize = FALSE)
+    ls_plots_PAAD
+} else {
+    message("PAAD: no eligible significant candidates.")
+}
+```
+
+```{r ESCC}
+df_Song_ESCC <- read_tsv("result/table/data_preparation/Song_ESCC/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz")
+df_Song_ESCC_cases <- read_csv("result/table/data_preparation/Song_ESCC/merged_patient_data_after_filterings.csv")
+
+genes_ESCC <- df_sig_mut %>%
+    filter(cancertype == "ESCC") %>%
+    pull(Gene) %>%
+    unique()
+
+df_res_ESCC <- map_dfr(genes_ESCC, function(gene_symbol) {
+    PerformFisher(df_Song_ESCC_cases, df_Song_ESCC, gene_symbol, "ESCC")
+})
+
+ls_plots_ESCC <- PlotValidation(df_res_ESCC)
+if (length(ls_plots_ESCC) > 0) {
+    p_ESCC <- wrap_plots(ls_plots_ESCC, ncol = min(5, length(ls_plots_ESCC)))
+    write_tsv(df_res_ESCC, str_glue("{outdir_table}/ESCC_mutation_validation_fisher.tsv"))
+    ggsave(str_glue("{outdir_pdf}/ESCC_mutation_validation.pdf"), p_ESCC,
+           width = 4 * min(5, length(ls_plots_ESCC)),
+           height = 5 * ceiling(length(ls_plots_ESCC) / 5), limitsize = FALSE)
+    ls_plots_ESCC
+} else {
+    message("ESCC: no eligible significant candidates.")
+}
+```
+
+```{r CESC}
+df_TCGA_CESC <- read_tsv("result/table/data_preparation/TCGA_CESC/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz")
+df_TCGA_CESC_cases <- read_csv("result/table/data_preparation/TCGA_CESC/merged_patient_data_after_filterings.csv")
+
+genes_CESC <- df_sig_mut %>%
+    filter(cancertype == "CESC") %>%
+    pull(Gene) %>%
+    unique()
+
+df_res_CESC <- map_dfr(genes_CESC, function(gene_symbol) {
+    PerformFisher(df_TCGA_CESC_cases, df_TCGA_CESC, gene_symbol, "CESC")
+})
+
+ls_plots_CESC <- PlotValidation(df_res_CESC)
+if (length(ls_plots_CESC) > 0) {
+    p_CESC <- wrap_plots(ls_plots_CESC, ncol = min(5, length(ls_plots_CESC)))
+    write_tsv(df_res_CESC, str_glue("{outdir_table}/CESC_mutation_validation_fisher.tsv"))
+    ggsave(str_glue("{outdir_pdf}/CESC_mutation_validation.pdf"), p_CESC,
+           width = 4 * min(5, length(ls_plots_CESC)),
+           height = 5 * ceiling(length(ls_plots_CESC) / 5), limitsize = FALSE)
+    ls_plots_CESC
+} else {
+    message("CESC: no eligible significant candidates.")
+}
+```
+
+```{r GAC}
+df_NCC_GAC <- read_tsv("result/table/data_preparation/NCC_GAC/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz",
+                       col_select = c(Tumor_Sample_Barcode, vep_Hugo_Symbol))
+df_NCC_GAC_cases <- read_csv("result/table/data_preparation/NCC_GAC/merged_patient_data_after_filterings.csv",
+                             col_select = c(Analysis_location, Tumor_Sample_Barcode, AGE,
+                                            smoking_status_2groups, mut_num_filtered, hypermutator))
+df_RCAST_GAC <- read_tsv("result/table/data_preparation/RCAST_GAC/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz",
+                         col_select = c(Tumor_Sample_Barcode, vep_Hugo_Symbol))
+df_RCAST_GAC_cases <- read_csv("result/table/data_preparation/RCAST_GAC/merged_patient_data_after_filterings.csv",
+                               col_select = c(Analysis_location, Tumor_Sample_Barcode, AGE,
+                                              smoking_status_2groups, mut_num_filtered, hypermutator))
+stopifnot(length(intersect(df_NCC_GAC_cases$Tumor_Sample_Barcode,
+                           df_RCAST_GAC_cases$Tumor_Sample_Barcode)) == 0)
+df_GAC_combined <- bind_rows(
+    df_NCC_GAC %>% mutate(dataset = "NCC"),
+    df_RCAST_GAC %>% mutate(dataset = "RCAST")
+)
+df_GAC_cases_combined <- bind_rows(
+    df_NCC_GAC_cases %>% mutate(dataset = "NCC"),
+    df_RCAST_GAC_cases %>% mutate(dataset = "RCAST")
+)
+
+genes_GAC <- df_sig_mut %>%
+    filter(cancertype == "GAC") %>%
+    pull(Gene) %>%
+    unique()
+
+df_res_GAC <- map_dfr(genes_GAC, function(gene_symbol) {
+    PerformFisher(df_GAC_cases_combined, df_GAC_combined, gene_symbol, "GAC")
+})
+
+ls_plots_GAC <- PlotValidation(df_res_GAC)
+if (length(ls_plots_GAC) > 0) {
+    p_GAC <- wrap_plots(ls_plots_GAC, ncol = min(5, length(ls_plots_GAC)))
+    write_tsv(df_res_GAC, str_glue("{outdir_table}/GAC_mutation_validation_fisher.tsv"))
+    ggsave(str_glue("{outdir_pdf}/GAC_mutation_validation.pdf"), p_GAC,
+           width = 4 * min(5, length(ls_plots_GAC)),
+           height = 5 * ceiling(length(ls_plots_GAC) / 5), limitsize = FALSE)
+    ls_plots_GAC
+} else {
+    message("GAC: no eligible significant candidates.")
+}
+```
+
+```{r combine_results}
+df_res <- bind_rows(
+    tibble(cancertype = character(), gene_symbol = character(),
+           n_alt_ever = integer(), n_wt_ever = integer(),
+           n_alt_never = integer(), n_wt_never = integer(),
+           p_fisher = double(), OR_fisher = double()),
+    df_res_LUAD, df_res_LUSC, df_res_PAAD, df_res_ESCC, df_res_CESC, df_res_GAC
+)
+
+df_res <- df_sig_mut %>%
+    transmute(cancertype = as.character(cancertype), gene_symbol = Gene) %>%
+    distinct() %>%
+    left_join(df_res, by = c("cancertype", "gene_symbol"))
+
+df_res %>% 
+    write_tsv(str_glue("{outdir_table}/Mutation_validation_all_fisher_results.tsv"))
+
+df_res %>% 
+    mutate(type_of_alteration = "Mutation") %>%
+    mutate(reference = ".") %>% 
+    mutate(name_of_cohorts = ".") %>% 
+    mutate(total_never = n_alt_never + n_wt_never) %>%
+    mutate(total_ever = n_alt_ever + n_wt_ever) %>%
+    mutate(prop_alt_never = n_alt_never / total_never) %>%
+    mutate(prop_alt_ever = n_alt_ever / total_ever) %>%
+    dplyr::select(cancertype, gene_symbol, type_of_alteration, reference, name_of_cohorts,
+                   total_never, n_alt_never,
+                   total_ever, n_alt_ever,
+                   p_fisher, OR_fisher) %>% 
+    filter(!is.na(cancertype)) %>%
+    write_tsv(str_glue("{outdir_table}/Mutation_validation_all_fisher_results_for_supplementary_table.tsv"))
+```
+
+```{r combined_plot}
+panel_width_combined  <- 2.5
+panel_height_combined <- 5
+ncol_combined <- 10
+
+ls_plots <- PlotValidation(df_res)
+if (length(ls_plots) > 0) {
+    p_knit <- wrap_plots(ls_plots, ncol = ncol_combined)
+    ggsave(str_glue("{outdir_pdf}/Mutation_validation_all.pdf"),
+           p_knit,
+           width = panel_width_combined * ncol_combined,
+           height = panel_height_combined * ceiling(length(ls_plots) / ncol_combined))
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

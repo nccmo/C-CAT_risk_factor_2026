@@ -1,0 +1,332 @@
+---
+title: "CNA validation"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+```
+
+```{r source}
+source("R/colors.R")
+source("R/validation_functions.R")
+```
+
+```{r make directory}
+outdir_table <- "result/table/DNAseq"
+outdir_pdf <- "result/pdf/DNAseq"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r validation_candidates}
+df_sig_cna <- read_tsv("../v8_submission/result/table/analysis/CNA/driver_CNA_enrichment_multivariate.tsv") %>%
+  mutate(is_sig_label = case_when(
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage >= 2^0.5 ~ "ever",
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage < 1/2^0.5 ~ "never",
+    TRUE ~ "not_sig"
+  )) %>%
+  filter(is_sig_label != "not_sig") %>%
+  mutate(mutfrac = (num_samples_alt_ever + num_samples_alt_never) / (num_samples_alt_ever + num_samples_wt_ever + num_samples_alt_never + num_samples_wt_never)) %>%
+  mutate(cancertype = factor(cancertype, levels = c("LUAD", "LNET", "LUSC","HNSC", "PAAD", "CUP", "GAC", "SACA", "ESCC", "COAD", "APAD", "SBC", "CESC"))) %>%
+  arrange(is_sig_label, cancertype, -mutfrac)
+
+df_sig_cna %>% 
+    write_tsv(str_glue("{outdir_table}/CNA_validation_all.tsv"))
+```
+
+```{r LUAD_Campbell}
+df_cases_LUAD_Campbell <- read_csv("result/table/data_preparation/Campbell_NSCLC/merged_patient_data_after_filterings.csv") %>%
+    filter(ONCOTREE_CODE == "LUAD") %>%
+    mutate(Tumor_Sample_Barcode = Patient_Barcode)
+
+alt_LUAD_Campbell_SOX2amp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/SOX2amp_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUAD_Campbell_STK11del <- read_tsv("result/table/data_preparation/Campbell_NSCLC/STK11del_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUAD_Campbell_CDK4amp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/CDK4amp_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUAD_Campbell_EGFRamp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/EGFRamp_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUAD_Campbell_MDM2amp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/MDM2amp_cases.tsv") %>%
+    pull(`Patient ID`)
+
+alt_cases_LUAD_Campbell <- list(
+    SOX2amp = alt_LUAD_Campbell_SOX2amp,
+    STK11del = alt_LUAD_Campbell_STK11del,
+    CDK4amp = alt_LUAD_Campbell_CDK4amp,
+    EGFRamp = alt_LUAD_Campbell_EGFRamp,
+    MDM2amp = alt_LUAD_Campbell_MDM2amp
+)
+
+cnas_LUAD_Campbell <- df_sig_cna %>%
+    filter(cancertype == "LUAD") %>%
+    pull(CNA_type) %>%
+    str_remove_all(" ") %>%
+    unique()
+df_res_LUAD_Campbell <- bind_rows(EmptyValidationResults(), map_dfr(cnas_LUAD_Campbell, function(cna) {
+    if (!cna %in% names(alt_cases_LUAD_Campbell)) {
+        message("LUAD_Campbell: no alteration list for ", cna)
+        return(tibble(gene_symbol = cna, cancertype = "LUAD",
+                      n_alt_ever = NA_integer_, n_wt_ever = NA_integer_,
+                      n_alt_never = NA_integer_, n_wt_never = NA_integer_,
+                      p_fisher = NA_real_, OR_fisher = NA_real_))
+    }
+    PerformFisherAlteration(df_cases_LUAD_Campbell, alt_cases_LUAD_Campbell[[cna]], cna, "LUAD")
+}))
+
+write_tsv(df_res_LUAD_Campbell, str_glue("{outdir_table}/LUAD_CNA_validation_fisher.tsv"))
+ls_plots_LUAD_Campbell <- PlotValidation(df_res_LUAD_Campbell)
+if (length(ls_plots_LUAD_Campbell) > 0) {
+    p_LUAD_Campbell <- wrap_plots(ls_plots_LUAD_Campbell, ncol = min(5, length(ls_plots_LUAD_Campbell)))
+    ggsave(str_glue("{outdir_pdf}/LUAD_CNA_validation.pdf"), p_LUAD_Campbell,
+           width = 4 * min(5, length(ls_plots_LUAD_Campbell)),
+           height = 5 * ceiling(length(ls_plots_LUAD_Campbell) / 5), limitsize = FALSE)
+    p_LUAD_Campbell
+} else {
+    message("LUAD_Campbell: no eligible significant candidates.")
+}
+```
+
+```{r LUSC_Campbell}
+df_cases_LUSC_Campbell <- read_csv("result/table/data_preparation/Campbell_NSCLC/merged_patient_data_after_filterings.csv") %>%
+    filter(ONCOTREE_CODE == "LUSC") %>%
+    mutate(Tumor_Sample_Barcode = Patient_Barcode)
+
+alt_LUSC_Campbell_SOX2amp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/SOX2amp_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUSC_Campbell_STK11del <- read_tsv("result/table/data_preparation/Campbell_NSCLC/STK11del_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUSC_Campbell_CDK4amp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/CDK4amp_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUSC_Campbell_EGFRamp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/EGFRamp_cases.tsv") %>%
+    pull(`Patient ID`)
+alt_LUSC_Campbell_MDM2amp <- read_tsv("result/table/data_preparation/Campbell_NSCLC/MDM2amp_cases.tsv") %>%
+    pull(`Patient ID`)
+
+alt_cases_LUSC_Campbell <- list(
+    SOX2amp = alt_LUSC_Campbell_SOX2amp,
+    STK11del = alt_LUSC_Campbell_STK11del,
+    CDK4amp = alt_LUSC_Campbell_CDK4amp,
+    EGFRamp = alt_LUSC_Campbell_EGFRamp,
+    MDM2amp = alt_LUSC_Campbell_MDM2amp
+)
+
+cnas_LUSC_Campbell <- df_sig_cna %>%
+    filter(cancertype == "LUSC") %>%
+    pull(CNA_type) %>%
+    str_remove_all(" ") %>%
+    unique()
+df_res_LUSC_Campbell <- bind_rows(EmptyValidationResults(), map_dfr(cnas_LUSC_Campbell, function(cna) {
+    if (!cna %in% names(alt_cases_LUSC_Campbell)) {
+        message("LUSC_Campbell: no alteration list for ", cna)
+        return(tibble(gene_symbol = cna, cancertype = "LUSC",
+                      n_alt_ever = NA_integer_, n_wt_ever = NA_integer_,
+                      n_alt_never = NA_integer_, n_wt_never = NA_integer_,
+                      p_fisher = NA_real_, OR_fisher = NA_real_))
+    }
+    PerformFisherAlteration(df_cases_LUSC_Campbell, alt_cases_LUSC_Campbell[[cna]], cna, "LUSC")
+}))
+
+write_tsv(df_res_LUSC_Campbell, str_glue("{outdir_table}/LUSC_CNA_validation_fisher.tsv"))
+ls_plots_LUSC_Campbell <- PlotValidation(df_res_LUSC_Campbell)
+if (length(ls_plots_LUSC_Campbell) > 0) {
+    p_LUSC_Campbell <- wrap_plots(ls_plots_LUSC_Campbell, ncol = min(5, length(ls_plots_LUSC_Campbell)))
+    ggsave(str_glue("{outdir_pdf}/LUSC_CNA_validation.pdf"), p_LUSC_Campbell,
+           width = 4 * min(5, length(ls_plots_LUSC_Campbell)),
+           height = 5 * ceiling(length(ls_plots_LUSC_Campbell) / 5), limitsize = FALSE)
+    p_LUSC_Campbell
+} else {
+    message("LUSC_Campbell: no eligible significant candidates.")
+}
+```
+
+```{r HNSC_TCGA}
+df_cases_HNSC_TCGA <- read_csv("result/table/data_preparation/TCGA_HNSC/merged_patient_data_after_filterings.csv") %>%
+    filter(CNA_avail == TRUE)
+
+alt_HNSC_TCGA_SOX2amp <- read_tsv("result/table/data_preparation/TCGA_HNSC/SOX2amp_cases.tsv") %>%
+    pull(`Sample ID`)
+
+alt_cases_HNSC_TCGA <- list(
+    SOX2amp = alt_HNSC_TCGA_SOX2amp
+)
+
+cnas_HNSC_TCGA <- df_sig_cna %>%
+    filter(cancertype == "HNSC") %>%
+    pull(CNA_type) %>%
+    str_remove_all(" ") %>%
+    unique()
+df_res_HNSC_TCGA <- bind_rows(EmptyValidationResults(), map_dfr(cnas_HNSC_TCGA, function(cna) {
+    if (!cna %in% names(alt_cases_HNSC_TCGA)) {
+        message("HNSC_TCGA: no alteration list for ", cna)
+        return(tibble(gene_symbol = cna, cancertype = "HNSC",
+                      n_alt_ever = NA_integer_, n_wt_ever = NA_integer_,
+                      n_alt_never = NA_integer_, n_wt_never = NA_integer_,
+                      p_fisher = NA_real_, OR_fisher = NA_real_))
+    }
+    PerformFisherAlteration(df_cases_HNSC_TCGA, alt_cases_HNSC_TCGA[[cna]], cna, "HNSC")
+}))
+
+write_tsv(df_res_HNSC_TCGA, str_glue("{outdir_table}/HNSC_CNA_validation_fisher.tsv"))
+ls_plots_HNSC_TCGA <- PlotValidation(df_res_HNSC_TCGA)
+if (length(ls_plots_HNSC_TCGA) > 0) {
+    p_HNSC_TCGA <- wrap_plots(ls_plots_HNSC_TCGA, ncol = min(5, length(ls_plots_HNSC_TCGA)))
+    ggsave(str_glue("{outdir_pdf}/HNSC_CNA_validation.pdf"), p_HNSC_TCGA,
+           width = 4 * min(5, length(ls_plots_HNSC_TCGA)),
+           height = 5 * ceiling(length(ls_plots_HNSC_TCGA) / 5), limitsize = FALSE)
+    p_HNSC_TCGA
+} else {
+    message("HNSC_TCGA: no eligible significant candidates.")
+}
+```
+
+```{r PAAD_TCGA}
+df_cases_PAAD_TCGA <- read_csv("result/table/data_preparation/TCGA_PAAD/merged_patient_data_after_filterings.csv") %>%
+    filter(CNA_avail == TRUE)
+
+alt_PAAD_TCGA_KRASamp <- read_tsv("result/table/data_preparation/TCGA_PAAD/KRASamp_cases.tsv") %>%
+    pull(`Sample ID`)
+
+alt_cases_PAAD_TCGA <- list(
+    KRASamp = alt_PAAD_TCGA_KRASamp
+)
+
+cnas_PAAD_TCGA <- df_sig_cna %>%
+    filter(cancertype == "PAAD") %>%
+    pull(CNA_type) %>%
+    str_remove_all(" ") %>%
+    unique()
+df_res_PAAD_TCGA <- bind_rows(EmptyValidationResults(), map_dfr(cnas_PAAD_TCGA, function(cna) {
+    if (!cna %in% names(alt_cases_PAAD_TCGA)) {
+        message("PAAD_TCGA: no alteration list for ", cna)
+        return(tibble(gene_symbol = cna, cancertype = "PAAD",
+                      n_alt_ever = NA_integer_, n_wt_ever = NA_integer_,
+                      n_alt_never = NA_integer_, n_wt_never = NA_integer_,
+                      p_fisher = NA_real_, OR_fisher = NA_real_))
+    }
+    PerformFisherAlteration(df_cases_PAAD_TCGA, alt_cases_PAAD_TCGA[[cna]], cna, "PAAD")
+}))
+
+write_tsv(df_res_PAAD_TCGA, str_glue("{outdir_table}/PAAD_CNA_validation_fisher.tsv"))
+ls_plots_PAAD_TCGA <- PlotValidation(df_res_PAAD_TCGA)
+if (length(ls_plots_PAAD_TCGA) > 0) {
+    p_PAAD_TCGA <- wrap_plots(ls_plots_PAAD_TCGA, ncol = min(5, length(ls_plots_PAAD_TCGA)))
+    ggsave(str_glue("{outdir_pdf}/PAAD_CNA_validation.pdf"), p_PAAD_TCGA,
+           width = 4 * min(5, length(ls_plots_PAAD_TCGA)),
+           height = 5 * ceiling(length(ls_plots_PAAD_TCGA) / 5), limitsize = FALSE)
+    p_PAAD_TCGA
+} else {
+    message("PAAD_TCGA: no eligible significant candidates.")
+}
+```
+
+```{r GAC_RCAST_NCC}
+gac_ratio_paths <- c(
+    RCAST = "../../data/RCAST_GAC/CNA/GC_CNratio_RCAST_only.tsv",
+    NCC = "../../data/NCC_GAC/GC_CNratio_NCC_only/GC_CNratio_NCC_only.tsv"
+)
+gac_amp_targets <- c("CCNE1amp", "KRASamp", "VEGFAamp", "ZNF217amp")
+cnas_GAC <- df_sig_cna %>%
+    filter(cancertype == "GAC") %>%
+    pull(CNA_type) %>%
+    str_remove_all(" ") %>%
+    intersect(gac_amp_targets)
+
+df_res_GAC <- EmptyValidationResults()
+if (length(cnas_GAC) > 0L) {
+    df_cases_GAC <- readxl::read_excel(
+        "ref/Totoki_NatGenet_2023/41588_2023_1333_MOESM3_ESM.xlsx",
+        sheet = "Suppl. Table 1", skip = 2, n_max = 1458
+    ) %>%
+        filter(`Age at diagnosis` >= 20, `Analysis location` %in% names(gac_ratio_paths),
+               !is.na(`Sample (DNA)`), `Sample (DNA)` != "",
+               `Smoking habit` %in% c("Smoker", "Non-smoker")) %>%
+        transmute(cohort = `Analysis location`, sample = `Sample (DNA)`,
+                  smoking_status_2groups = if_else(`Smoking habit` == "Smoker", "Ever", "Never")) %>%
+        distinct()
+
+    df_calls_GAC <- imap_dfr(gac_ratio_paths, function(path, cohort) {
+        ReadGACRatioCalls(path, str_remove(cnas_GAC, "amp$")) %>%
+            mutate(cohort = cohort, CNA = paste0(gene, "amp"))
+    }) %>%
+        inner_join(df_cases_GAC, by = c("cohort", "sample"), relationship = "many-to-one") %>%
+        mutate(Tumor_Sample_Barcode = paste(cohort, sample, sep = ":"))
+
+    df_res_GAC <- bind_rows(df_res_GAC, map_dfr(cnas_GAC, function(cna) {
+        df_gene <- filter(df_calls_GAC, CNA == cna)
+        if (n_distinct(df_gene$smoking_status_2groups) < 2L) {
+            message("GAC: both smoking groups need callable samples for ", cna)
+            return(EmptyValidationResults())
+        }
+        PerformFisherAlteration(df_gene, df_gene$Tumor_Sample_Barcode[df_gene$amp], cna, "GAC")
+    }))
+}
+
+write_tsv(df_res_GAC, str_glue("{outdir_table}/GAC_CNA_validation_fisher.tsv"))
+ls_plots_GAC <- PlotValidation(df_res_GAC)
+if (length(ls_plots_GAC) > 0L) {
+    p_GAC <- wrap_plots(ls_plots_GAC, ncol = min(5, length(ls_plots_GAC)))
+    ggsave(str_glue("{outdir_pdf}/GAC_CNA_validation.pdf"), p_GAC,
+           width = 4 * min(5, length(ls_plots_GAC)),
+           height = 5 * ceiling(length(ls_plots_GAC) / 5), limitsize = FALSE)
+    p_GAC
+}
+```
+
+```{r combine_results}
+df_res <- df_sig_cna %>%
+    transmute(cancertype = as.character(cancertype), CNA = str_remove_all(CNA_type, " ")) %>%
+    distinct() %>%
+    left_join(bind_rows(df_res_LUAD_Campbell, df_res_LUSC_Campbell, df_res_HNSC_TCGA,
+                        df_res_PAAD_TCGA, df_res_GAC) %>%
+                  rename(CNA = gene_symbol), by = c("cancertype", "CNA"))
+df_res %>% 
+    write_tsv(str_glue("{outdir_table}/CNA_validation_all_fisher_results.tsv"))
+
+df_res %>% 
+    mutate(type_of_alteration = "CNA") %>%
+    mutate(reference = ".") %>% 
+    mutate(name_of_cohorts = ".") %>% 
+    mutate(total_never = n_alt_never + n_wt_never) %>%
+    mutate(total_ever = n_alt_ever + n_wt_ever) %>%
+    mutate(prop_alt_never = n_alt_never / total_never) %>%
+    mutate(prop_alt_ever = n_alt_ever / total_ever) %>%
+    dplyr::select(cancertype, CNA, type_of_alteration, reference, name_of_cohorts,
+                   total_never, n_alt_never,
+                   total_ever, n_alt_ever,
+                   p_fisher, OR_fisher) %>%
+    filter(!is.na(total_never)) %>%
+    mutate(cancertype = factor(cancertype, levels = c("LUAD", "LNET", "LUSC","HNSC", "PAAD", "CUP", "GAC", "SACA", "ESCC", "COAD", "APAD", "SBC", "CESC"))) %>%
+    arrange(cancertype) %>%
+    write_tsv(str_glue("{outdir_table}/CNA_validation_all_fisher_results_for_supplementary_table.tsv"))
+```
+
+```{r combined_plot}
+panel_width_combined  <- 2.5
+panel_height_combined <- 5
+ncol_combined <- 5
+
+ls_plots <- PlotValidation(rename(df_res, gene_symbol = CNA))
+if (length(ls_plots) > 0) {
+    p_knit <- wrap_plots(ls_plots, ncol = ncol_combined) +
+        plot_annotation(title = "Validation of CNA enrichment",
+                        subtitle = "Significant discovery associations (q < 0.05); unavailable data shown explicitly")
+    ggsave(str_glue("{outdir_pdf}/CNA_validation_all.pdf"), p_knit,
+           width = panel_width_combined * ncol_combined,
+           height = panel_height_combined * ceiling(length(ls_plots) / ncol_combined))
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

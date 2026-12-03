@@ -1,0 +1,207 @@
+---
+title: "CNA count"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/CNA"
+outdir_pdf <- "result/pdf/analysis/CNA"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+df_CNA <- read_csv("result/table/data_preparation/merged/merged_CNV_data.csv", na = c("", "NA", ".")) %>%
+  mutate(CNA_type = case_when(
+    Alt == "Amplification" ~ str_glue("{Gene} amp"),
+    Alt == "Deletion" ~ str_glue("{Gene} del")
+  )) %>%
+  filter(Tumor_Sample_Barcode %in% patient_data$Tumor_Sample_Barcode)
+
+all_cancertypes_fct <- read_tsv("data/cancertype_fct_v2.tsv", col_names = "cancertype") %>%
+  pull(cancertype) %>%
+  intersect(unique(patient_data$cancertype_CCAT))
+```
+
+```{r CNA count}
+df_sample_cna_counts <- df_CNA %>% 
+  group_by(Tumor_Sample_Barcode) %>% 
+  summarize(CNA_count = n()) %>%
+  ungroup()
+print(df_sample_cna_counts)
+
+df_patients_with_cna_counts <- patient_data %>% 
+  left_join(df_sample_cna_counts, by = "Tumor_Sample_Barcode") %>% 
+  mutate(CNA_count = if_else(is.na(CNA_count), 0, CNA_count))
+
+print(df_patients_with_cna_counts)
+```
+
+```{r glm}
+df_cna_count_smoking_results <- tibble(
+  cancertype = all_cancertypes_fct,
+  evermean = NA_real_,
+  nevermean = NA_real_,
+  evermedian = NA_real_,
+  nevermedian = NA_real_,
+  mean_diff = NA_real_,
+  median_diff = NA_real_,
+  glm_pval_EvsN = NA_real_
+)
+
+df_cna_count_alcohol_results <- tibble(
+  cancertype = all_cancertypes_fct,
+  truemean = NA_real_,
+  falsemean = NA_real_,
+  truemedian = NA_real_,
+  falsemedian = NA_real_,
+  mean_diff = NA_real_,
+  median_diff = NA_real_,
+  glm_pval_TvsF = NA_real_
+)
+
+for (i in seq_along(all_cancertypes_fct)) {
+  mycancertype <- all_cancertypes_fct[i]
+  df_tmp <- df_patients_with_cna_counts %>%
+    filter(cancertype_CCAT == mycancertype) %>%
+    mutate(smoking_group = factor(smoking_group, c("Never", "Ever")),
+           alcohol_group = factor(alcohol_group, c("FALSE", "TRUE")))
+
+  model_tmp <- MASS::glm.nb(CNA_count ~ smoking_group + alcohol_group + Age, data = df_tmp)
+  df_model <- broom::tidy(model_tmp)
+
+  df_smk_row <- df_model %>% filter(term == "smoking_groupEver")
+  df_alc_row <- df_model %>% filter(term == "alcohol_groupTRUE")
+
+  df_cna_count_smoking_results$evermean[i] <- mean(df_tmp %>% filter(smoking_group == "Ever") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_smoking_results$nevermean[i] <- mean(df_tmp %>% filter(smoking_group == "Never") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_smoking_results$evermedian[i] <- median(df_tmp %>% filter(smoking_group == "Ever") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_smoking_results$nevermedian[i] <- median(df_tmp %>% filter(smoking_group == "Never") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_smoking_results$mean_diff[i] <- df_cna_count_smoking_results$evermean[i] - df_cna_count_smoking_results$nevermean[i]
+  df_cna_count_smoking_results$median_diff[i] <- df_cna_count_smoking_results$evermedian[i] - df_cna_count_smoking_results$nevermedian[i]
+  df_cna_count_smoking_results$glm_pval_EvsN[i] <- df_smk_row$p.value
+
+  df_cna_count_alcohol_results$truemean[i] <- mean(df_tmp %>% filter(alcohol_group == "TRUE") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_alcohol_results$falsemean[i] <- mean(df_tmp %>% filter(alcohol_group == "FALSE") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_alcohol_results$truemedian[i] <- median(df_tmp %>% filter(alcohol_group == "TRUE") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_alcohol_results$falsemedian[i] <- median(df_tmp %>% filter(alcohol_group == "FALSE") %>% pull(CNA_count), na.rm = TRUE)
+  df_cna_count_alcohol_results$mean_diff[i] <- df_cna_count_alcohol_results$truemean[i] - df_cna_count_alcohol_results$falsemean[i]
+  df_cna_count_alcohol_results$median_diff[i] <- df_cna_count_alcohol_results$truemedian[i] - df_cna_count_alcohol_results$falsemedian[i]
+  df_cna_count_alcohol_results$glm_pval_TvsF[i] <- df_alc_row$p.value
+}
+
+df_cna_count_smoking_results_adjusted <- df_cna_count_smoking_results %>%
+  mutate(glm_qval_EvsN = p.adjust(glm_pval_EvsN, method = "BH"))
+
+df_cna_count_alcohol_results_adjusted <- df_cna_count_alcohol_results %>%
+  mutate(glm_qval_TvsF = p.adjust(glm_pval_TvsF, method = "BH"))
+
+df_cna_count_smoking_results_adjusted %>%
+  arrange(glm_qval_EvsN) %>%
+  write_tsv(str_glue("{outdir_table}/CNAcount_smokingstatus_glmNB_ageadjusted.tsv"))
+
+df_cna_count_alcohol_results_adjusted %>%
+  arrange(glm_qval_TvsF) %>%
+  write_tsv(str_glue("{outdir_table}/CNAcount_alcoholstatus_glmNB_ageadjusted.tsv"))
+
+smk_label_q <- df_cna_count_smoking_results_adjusted %>%
+  filter(glm_qval_EvsN < 0.01) %>%
+  mutate(label = str_glue("{cancertype}, q={signif(glm_qval_EvsN, 2)}")) %>%
+  pull(label)
+
+alc_label_q <- df_cna_count_alcohol_results_adjusted %>%
+  filter(glm_qval_TvsF < 0.01) %>%
+  mutate(label = str_glue("{cancertype}, q={signif(glm_qval_TvsF, 2)}")) %>%
+  pull(label)
+
+print(df_cna_count_smoking_results_adjusted)
+print(df_cna_count_alcohol_results_adjusted)
+```
+
+```{r smoking plot}
+p_average_smk <- df_patients_with_cna_counts %>%
+  group_by(cancertype_CCAT, smoking_group) %>%
+  summarise(mean = mean(CNA_count, na.rm = TRUE),
+            sd = sd(CNA_count, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = all_cancertypes_fct)) %>%
+  mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) %>%
+  ggplot(aes(x = cancertype_CCAT, y = mean, group = smoking_group, fill = smoking_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7)) +
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) +
+  labs(x = "Tumor type", y = "Average of CNA count", fill = "Smoking Status",
+       caption = str_glue("~Smoking + Alcohol + Age, Smoking EvsN q < 0.01: {str_c(smk_label_q, collapse = ', ')}")) +
+  theme(aspect.ratio = 1 / 5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 10)) +
+  scale_fill_manual(values = Smoking2groups_colors) +
+  coord_cartesian(ylim = c(0, 16)) +
+  scale_y_continuous(expand = c(0, 0))
+p_average_smk
+```
+
+```{r alcohol plot}
+p_average_alc <- df_patients_with_cna_counts %>%
+  group_by(cancertype_CCAT, alcohol_group) %>%
+  summarise(mean = mean(CNA_count, na.rm = TRUE),
+            sd = sd(CNA_count, na.rm = TRUE),
+            n = n()) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = all_cancertypes_fct)) %>%
+  mutate(alcohol_group = factor(alcohol_group, levels = c("FALSE", "TRUE"))) %>%
+  ggplot(aes(x = cancertype_CCAT, y = mean, group = alcohol_group, fill = alcohol_group)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.7) +
+  geom_linerange(aes(ymin = mean,
+                     ymax = mean + sd),
+                 position = position_dodge(width = 0.7)) +
+  geom_errorbar(aes(ymin = mean + sd,
+                    ymax = mean + sd),
+                position = position_dodge(width = 0.7),
+                width = 0.5) +
+  labs(x = "Tumor type", y = "Average of CNA count", fill = "Alcohol Status",
+       caption = str_glue("~Smoking + Alcohol + Age, Alcohol TvsF q < 0.01: {str_c(alc_label_q, collapse = ', ')}")) +
+  theme(aspect.ratio = 1 / 5,
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+        plot.caption = element_text(hjust = 0, size = 10)) +
+  scale_fill_manual(values = Alcohol_colors) +
+  coord_cartesian(ylim = c(0, 16)) +
+  scale_y_continuous(expand = c(0, 0))
+p_average_alc
+```
+
+```{r save}
+pdf(str_glue("{outdir_pdf}/CNA_mean_number_by_smoking_and_alcohol.pdf"), width = 10, height = 10)
+print(p_average_smk / p_average_alc)
+dev.off()
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

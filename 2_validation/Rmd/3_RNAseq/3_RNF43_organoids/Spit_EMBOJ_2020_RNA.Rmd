@@ -1,0 +1,249 @@
+---
+title: "DEG + GSEA analysis: RNF43 organoids"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(fgsea)
+library(logging)
+library(ggrepel)
+library(edgeR)
+library(limma)
+library(patchwork)
+```
+
+```{r make directory}
+outdir_table <- "result/table/RNAseq/RNF43_organoids/"
+outdir_pdf <- "result/pdf/RNAseq/RNF43_organoids/"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r source}
+source("R/colors.R")
+source("R/RNAanalysis_human.R")
+```
+
+```{r read in expression data}
+df_readcount <- read_tsv("ref/Spit_EMBOJ_2020/GSE129288_raw_counts_GRCh38.p13_NCBI.tsv.gz")
+mat_exp <- df_readcount %>%
+  column_to_rownames("GeneID") %>%
+  as.matrix()
+
+colnames(mat_exp) <- c("WT_full_rep1", "TP53KO_full_rep1", "onco-RNF43_TP53KO_full_rep1", 
+                       "WT_lowWnt_rep1", "TP53KO_lowWnt_rep1", "onco-RNF43_TP53KO_lowWnt_rep1",
+                        "WT_full_rep2", "TP53KO_full_rep2", "onco-RNF43_TP53KO_full_rep2",
+                       "WT_lowWnt_rep2", "TP53KO_lowWnt_rep2", "onco-RNF43_TP53KO_lowWnt_rep2",
+                        "WT_full_rep3", "TP53KO_full_rep3", "onco-RNF43_TP53KO_full_rep3",
+                       "WT_lowWnt_rep3", "TP53KO_lowWnt_rep3", "onco-RNF43_TP53KO_lowWnt_rep3")
+
+dim(mat_exp)
+mat_exp[1:5, 1:5]
+```
+
+```{r entrez matrix}
+entrez_pc <- df_gene_map_pc %>%
+  filter(!is.na(entrezgene_id), entrezgene_id != "") %>%
+  pull(entrezgene_id) %>%
+  unique()
+
+mat_exp_entrez <- mat_exp[rownames(mat_exp) %in% entrez_pc, , drop = FALSE]
+
+length(entrez_pc)
+dim(mat_exp)
+dim(mat_exp_entrez)
+mat_exp_entrez[1:5, 1:5]
+```
+
+```{r sample selection}
+mat_TP53ko_full <- mat_exp_entrez[, c("TP53KO_full_rep1", "TP53KO_full_rep2", "TP53KO_full_rep3")]
+mat_RNF43mut_TP53ko_full <- mat_exp_entrez[, c("onco-RNF43_TP53KO_full_rep1", "onco-RNF43_TP53KO_full_rep2", "onco-RNF43_TP53KO_full_rep3")]
+mat_TP53ko_lowWnt <- mat_exp_entrez[, c("TP53KO_lowWnt_rep1", "TP53KO_lowWnt_rep2", "TP53KO_lowWnt_rep3")]
+mat_RNF43mut_TP53ko_lowWnt <- mat_exp_entrez[, c("onco-RNF43_TP53KO_lowWnt_rep1", "onco-RNF43_TP53KO_lowWnt_rep2", "onco-RNF43_TP53KO_lowWnt_rep3")]
+
+dim(mat_RNF43mut_TP53ko_full)
+dim(mat_TP53ko_full)
+```
+
+```{r DEG}
+df_res_RNF43mut_vs_wt_full <- edgeR_limmavoom(mat_RNF43mut_TP53ko_full, mat_TP53ko_full)
+df_res_RNF43mut_vs_wt_full %>%
+  write_tsv(str_glue("{outdir_table}/edgeR_limmavoom_output_RNF43mut_vs_wt_full.tsv"))
+```
+
+```{r volcano}
+summary(df_res_RNF43mut_vs_wt_full$log2FoldChange)
+logfc_threshold <- 0.5
+p_threshold <- 0.01
+
+df_res_RNF43mut_vs_wt_full %>%
+  mutate(
+    diffexpressed = case_when(
+      log2FoldChange >= logfc_threshold & pvalue < p_threshold  ~ "UP",
+      log2FoldChange <= -logfc_threshold & pvalue < p_threshold ~ "DOWN",
+      TRUE ~ "NO"
+   )) %>% 
+   pull(diffexpressed) %>%
+   table(useNA = "ifany") 
+
+pdf(str_glue("{outdir_pdf}/volcano_RNF43mut_vs_wt.pdf"), width = 6, height = 6)
+PlotVolcanoP(df_res_RNF43mut_vs_wt_full, "RNF43mut vs WT", "RNF43", label_genes = FALSE)
+dev.off()
+
+pdf(str_glue("{outdir_pdf}/volcano_RNF43mut_vs_wt_wide.pdf"), width = 9, height = 6)
+print(PlotVolcanoP(df_res_RNF43mut_vs_wt_full, "RNF43mut vs WT", "RNF43", label_genes = FALSE,
+                   point_size = 4, point_stroke = 0) + theme(aspect.ratio = 2 / 3))
+dev.off()
+```
+
+```{r GSEA}
+genevec_stats_RNF43_full <- df_res_RNF43mut_vs_wt_full$stat
+names(genevec_stats_RNF43_full) <- df_res_RNF43mut_vs_wt_full$entrezgene_id
+
+set.seed(123)
+res_RNF43_full <- performGSEA(genevec_stats_RNF43_full)
+res_RNF43_full %>%
+  writexl::write_xlsx(
+    path = str_glue("{outdir_table}/fgsea_msigdb_hallmark_RNF43mut_vs_wt_full.xlsx")
+  )
+```
+
+```{r GSEA plot}
+padj_cutoff <- 0.001
+NES_cutoff <- 2.5
+
+df_hallmark_RNF43_full <- res_RNF43_full$h.all.v2026.1.Hs.entrez.gmt %>% 
+  mutate(pathway2 = str_remove(pathway, "HALLMARK_")) %>% 
+  mutate(pathway2 = str_replace_all(pathway2, "_", " ")) %>% 
+  mutate(pathway2 = str_to_sentence(pathway2))
+
+pathway_order <- df_hallmark_RNF43_full %>%
+  filter(padj < padj_cutoff & abs(NES) >= NES_cutoff) %>%
+  arrange(NES) %>%
+  pull(pathway2)
+p_hallmark_bar <- df_hallmark_RNF43_full %>% 
+  filter(padj < padj_cutoff & abs(NES) >= NES_cutoff) %>%
+  mutate(NES = case_when(
+    NES > 6 ~ 6,
+    NES < -6 ~ -6,
+    TRUE ~ NES
+  )) %>%
+  mutate(pathway2 = factor(pathway2, levels = pathway_order)) %>%
+  ggplot(aes(x = NES, y = pathway2, fill = NES > 0)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = c("TRUE" = "red", "FALSE" = "blue")) +
+  labs(
+    title = str_glue("GSEA Hallmark pathways\nRNF43mut({ncol(mat_RNF43mut_TP53ko_full)}) vs WT({ncol(mat_TP53ko_full)})"),
+    subtitle = str_glue("Filtered by padj < {padj_cutoff} and |NES| >= {NES_cutoff}"),
+    x = "NES",
+    y = NULL
+  ) +
+  scale_x_continuous(limits = c(-6, 6), breaks = seq(-6, 6, 3)) +
+  theme(axis.text.y = element_text(size = 11),
+        legend.position = "none")
+
+p_hallmark_bar + theme(aspect.ratio = 1)
+ggsave(str_glue("{outdir_pdf}/GSEA_Hallmark_NES_barplot_RNF43mut_vs_wt_full.pdf"), width = 8, height = 8)
+
+BARPLOT_PAD_IN <- 1.3
+BARPLOT_PER_BAR_IN <- 0.35
+n_bar_hallmark <- length(pathway_order)
+ggsave(str_glue("{outdir_pdf}/GSEA_Hallmark_NES_barplot_RNF43mut_vs_wt_full_barheight.pdf"),
+       plot = p_hallmark_bar,
+       width = 8,
+       height = BARPLOT_PAD_IN + BARPLOT_PER_BAR_IN * n_bar_hallmark,
+       limitsize = FALSE)
+
+TOP_N_BAR <- 15
+pathway_order_top15 <- df_hallmark_RNF43_full %>%
+  filter(padj < padj_cutoff & abs(NES) >= NES_cutoff) %>%
+  slice_max(abs(NES), n = TOP_N_BAR, with_ties = FALSE) %>%
+  arrange(NES) %>%
+  pull(pathway2)
+p_hallmark_bar_top15 <- df_hallmark_RNF43_full %>%
+  filter(pathway2 %in% pathway_order_top15) %>%
+  mutate(NES = case_when(
+    NES > 6 ~ 6,
+    NES < -6 ~ -6,
+    TRUE ~ NES
+  )) %>%
+  mutate(pathway2 = factor(pathway2, levels = pathway_order_top15)) %>%
+  ggplot(aes(x = NES, y = pathway2, fill = NES > 0)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = c("TRUE" = "red", "FALSE" = "blue")) +
+  labs(
+    title = str_glue("GSEA Hallmark pathways\nRNF43mut({ncol(mat_RNF43mut_TP53ko_full)}) vs WT({ncol(mat_TP53ko_full)})"),
+    subtitle = str_glue("Top {TOP_N_BAR} by |NES| among padj < {padj_cutoff} and |NES| >= {NES_cutoff}"),
+    x = "NES",
+    y = NULL
+  ) +
+  scale_x_continuous(limits = c(-6, 6), breaks = seq(-6, 6, 3)) +
+  theme(axis.text.y = element_text(size = 11),
+        aspect.ratio = 1,
+        legend.position = "none")
+p_hallmark_bar_top15
+ggsave(str_glue("{outdir_pdf}/GSEA_Hallmark_NES_barplot_RNF43mut_vs_wt_full_top15.pdf"), plot = p_hallmark_bar_top15, width = 8, height = 8)
+
+ls_hallmark <- gmtPathways(fs::path(msigdb_dir, "h.all.v2026.1.Hs.entrez.gmt"))
+stats <- sort(genevec_stats_RNF43_full, decreasing = TRUE)
+
+sig_up_pathways <- df_hallmark_RNF43_full %>%
+  filter(padj < padj_cutoff & NES >= NES_cutoff) %>%
+  arrange(desc(abs(NES))) %>%
+  pull(pathway)
+ls_p_up <- vector("list", length(sig_up_pathways))
+for (i in seq_along(sig_up_pathways)) {
+  ls_p_up[[i]] <- MakeEnrichmentPlot(sig_up_pathways[i], df_hallmark_RNF43_full, stats, ls_hallmark)
+}
+
+sig_down_pathways <- df_hallmark_RNF43_full %>%
+  filter(padj < padj_cutoff & NES <= -NES_cutoff) %>%
+  arrange(desc(abs(NES))) %>%
+  pull(pathway)
+ls_p_down <- vector("list", length(sig_down_pathways))
+for (i in seq_along(sig_down_pathways)) {
+  ls_p_down[[i]] <- MakeEnrichmentPlot(sig_down_pathways[i], df_hallmark_RNF43_full, stats, ls_hallmark)
+}
+
+pdf(str_glue("{outdir_pdf}/GSEA_Hallmark_enrichmentplots_RNF43mut_vs_wt_full_up.pdf"), width = 10, height = 10)
+wrap_plots(ls_p_up, ncol = 3)
+dev.off()
+
+pdf(str_glue("{outdir_pdf}/GSEA_Hallmark_enrichmentplots_RNF43mut_vs_wt_full_down.pdf"), width = 20, height = 10)
+wrap_plots(ls_p_down, ncol = 6)
+dev.off()
+
+select_pathways <- c(
+  "HALLMARK_E2F_TARGETS",
+  "HALLMARK_G2M_CHECKPOINT",
+  "HALLMARK_INFLAMMATORY_RESPONSE",
+  "HALLMARK_MYC_TARGETS_V1",
+  "HALLMARK_MYC_TARGETS_V2",
+  "HALLMARK_ALLOGRAFT_REJECTION",
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+  "HALLMARK_INTERFERON_GAMMA_RESPONSE"
+)
+stopifnot(all(select_pathways %in% df_hallmark_RNF43_full$pathway))
+
+ls_p_select <- vector("list", length(select_pathways))
+for (i in seq_along(select_pathways)) {
+  ls_p_select[[i]] <- MakeEnrichmentPlot(select_pathways[i], df_hallmark_RNF43_full, stats, ls_hallmark)
+}
+
+pdf(str_glue("{outdir_pdf}/GSEA_Hallmark_enrichmentplots_RNF43mut_vs_wt_full_select.pdf"), width = 10, height = 10)
+print(wrap_plots(ls_p_select, ncol = 3))
+dev.off()
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

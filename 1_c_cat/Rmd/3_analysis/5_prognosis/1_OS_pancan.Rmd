@@ -1,0 +1,299 @@
+---
+title: "Prognosis analysis"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(survival)
+library(survminer)
+library(patchwork)
+```
+
+```{r source}
+source("R/utils.R", local = TRUE)
+source("R/survival2.R", local = TRUE)
+```
+
+```{r make directory, message=FALSE, warning=TRUE}
+outdir_table <- "result/table/analysis/prognosis"
+outdir_pdf <- "result/pdf/analysis/prognosis"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in patient data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = c("", "NA")) %>%
+  dplyr::rename(cancertype_CCAT = major_gt300) 
+
+df_survival_eligible_patients <- patient_data %>%
+  mutate(Sex_name = factor(Sex_name, levels = c("Woman", "Man"))) %>% 
+  mutate(smoking_group = factor(smoking_group, levels = c("Never", "Ever"))) %>% 
+  filter(!is.na(PS_group)) %>%
+  filter(!is.na(OS_months)) %>%
+  filter(!is.na(OS)) %>%
+  mutate(OS_months = as.numeric(OS_months)) %>% 
+  mutate(OS = as.numeric(OS))
+
+df_survival_eligible_patients %>% 
+  filter(smoking_group == "Ever") %>% 
+  filter(Cause_of_death_name %in% c("Cancer death in other parts", 
+                                    "Death from other diseases", 
+                                    "Death from the primary disease")) %>%
+  group_by(Cause_of_death_name) %>%
+  summarise(n = n()) %>% 
+  mutate(percent = n / sum(n))
+
+table(df_survival_eligible_patients$OS, useNA = "ifany")
+table(df_survival_eligible_patients$PS_group, useNA = "ifany")
+summary(df_survival_eligible_patients$OS_months, na.rm = TRUE)
+
+all_cancertypes_fct <- df_survival_eligible_patients %>% 
+  filter(cancertype_CCAT != "NA" | is.na(cancertype_CCAT)) %>%
+  pull(cancertype_CCAT) %>% 
+  unique() %>% 
+  sort()
+```
+
+```{r fit}
+all_cancertypes_with_all <- c(all_cancertypes_fct, "All")
+
+ls_fit_smoking <- map(all_cancertypes_with_all,
+                      ~ FitSurvSmoking(SubsetCancer(df_survival_eligible_patients, .x), .x)) %>%
+  set_names(all_cancertypes_with_all)
+
+ls_fit_alcohol <- map(all_cancertypes_with_all,
+                      ~ FitSurvAlcohol(SubsetCancer(df_survival_eligible_patients, .x), .x)) %>%
+  set_names(all_cancertypes_with_all)
+
+ListFailedFits(map_dfr(ls_fit_smoking, "summary"))
+ListFailedFits(map_dfr(ls_fit_alcohol, "summary"))
+```
+
+```{r smoking KM}
+ls_p_smoking <- map(ls_fit_smoking[all_cancertypes_fct], DrawSurvSmoking, xlimit = 24)
+
+p_knit <- ls_p_smoking
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_smoking_in_each_cancertype.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+
+sig_cancertypes_smoking <- map_dfr(ls_fit_smoking, "summary") %>%
+  filter(cancertype != "All", pval_coxph < 0.05) %>%
+  pull(cancertype)
+
+p_knit <- ls_p_smoking[sig_cancertypes_smoking]
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_smoking_selected_cancertype.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+
+p_knit <- DrawSurvSmoking(ls_fit_smoking[["All"]], xlimit = 24, mytitle = "All Cancers")
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_smoking_allcancer.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+
+p_knit <- DrawSurvSmoking(ls_fit_smoking[["All"]], xlimit = 48, risk_break_by = 12, mytitle = "All Cancers")
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_smoking_allcancer_48months.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+```
+
+```{r alcohol KM}
+ls_p_alcohol <- map(ls_fit_alcohol[all_cancertypes_fct], DrawSurvAlcohol, xlimit = 24)
+
+p_knit <- ls_p_alcohol
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_alcohol_in_each_cancertype.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+
+sig_cancertypes_alcohol <- map_dfr(ls_fit_alcohol, "summary") %>%
+  filter(cancertype != "All", pval_coxph < 0.05) %>%
+  pull(cancertype)
+
+p_knit <- ls_p_alcohol[sig_cancertypes_alcohol]
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_alcohol_selected_cancertype.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+
+p_knit <- DrawSurvAlcohol(ls_fit_alcohol[["All"]], xlimit = 24, mytitle = "All Cancers")
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_alcohol_allcancer.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+
+p_knit <- DrawSurvAlcohol(ls_fit_alcohol[["All"]], xlimit = 48, risk_break_by = 12, mytitle = "All Cancers")
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_alcohol_allcancer_48months.pdf"), width = 6, height = 5.5)
+print(p_knit)
+dev.off()
+p_knit
+```
+
+```{r save smoking res}
+df_res_smoking <- map_dfr(ls_fit_smoking, "summary")
+print(df_res_smoking)
+
+df_res_smoking %>% 
+  write_tsv(str_glue("{outdir_table}/C-CAT_survival_OSfromCGP_smoking_comparison.tsv"))
+
+df_res_smoking %>% 
+  filter(cancertype == "All") %>% 
+  glimpse()
+```
+
+```{r smoking HR fig}
+cancertype_order_smoking <- df_res_smoking %>% 
+  arrange(-hr_coxph) %>%
+  pull(cancertype) %>% 
+  setdiff(c("All")) %>% 
+  c("All", " ", .)
+
+hr_log2_limit <- 1.5
+label_offset <- 0.22
+
+p_knit <- df_res_smoking %>% 
+  mutate(cancertype = factor(cancertype, levels = rev(cancertype_order_smoking))) %>%
+  mutate(log2hr = log2(hr_coxph),
+         log2conflow = log2(hr_coxph_conf_low),
+         log2confhigh = log2(hr_coxph_conf_high)) %>%
+  mutate(is_trunc_low  = log2conflow  < -hr_log2_limit,
+         is_trunc_high = log2confhigh >  hr_log2_limit,
+         log2conflow_plot  = pmax(log2conflow,  -hr_log2_limit),
+         log2confhigh_plot = pmin(log2confhigh,  hr_log2_limit)) %>%
+  mutate(is_sig = if_else(pval_coxph < 0.05, "TRUE", "FALSE")) %>%
+  mutate(ever_label = str_glue("({scales::label_comma()(ever_num)})")) %>%
+  mutate(never_label = str_glue("({scales::label_comma()(never_num)})")) %>%
+  ggplot(aes(x = cancertype, y = log2hr, ymin = log2conflow_plot, ymax = log2confhigh_plot)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50", linewidth = 0.8) +
+  geom_errorbar(aes(color = is_sig), width = 0.5) +
+  geom_segment(data = ~ dplyr::filter(.x, is_trunc_low),
+               aes(x = cancertype, xend = cancertype,
+                   y = -hr_log2_limit + 0.15, yend = -hr_log2_limit, color = is_sig),
+               arrow = arrow(length = unit(0.15, "cm"), type = "open"),
+               inherit.aes = FALSE, show.legend = FALSE) +
+  geom_segment(data = ~ dplyr::filter(.x, is_trunc_high),
+               aes(x = cancertype, xend = cancertype,
+                   y = hr_log2_limit - 0.15, yend = hr_log2_limit, color = is_sig),
+               arrow = arrow(length = unit(0.15, "cm"), type = "open"),
+               inherit.aes = FALSE, show.legend = FALSE) +
+  geom_point(aes(color = is_sig), size = 3) +
+  geom_text(aes(x = cancertype, y =  hr_log2_limit + label_offset, label = ever_label),
+            color = "black", size = 3) +
+  geom_text(aes(x = cancertype, y = -hr_log2_limit - label_offset, label = never_label),
+            color = "black", size = 3) +
+  scale_color_manual(values = c("TRUE" = "red", "FALSE" = "black")) +
+  scale_x_discrete(drop = FALSE,
+                   labels = ~ if_else(.x == "All", "Entire cohort", .x)) +
+  scale_y_continuous(breaks = seq(-hr_log2_limit, hr_log2_limit, by = 0.5),
+                     limits = c(-hr_log2_limit, hr_log2_limit),
+                     oob = scales::oob_keep,
+                     expand = expansion(mult = 0.03)) +
+  coord_flip(clip = "off") +
+  xlab(NULL) +
+  ylab(expression(log[2] * "(hazard ratio)")) +
+  theme(aspect.ratio = 5/2,
+        legend.position = "none",
+        axis.line.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.y = element_text(margin = margin(r = 45)),
+        plot.margin = margin(t = 5.5, r = 50, b = 5.5, l = 5.5))
+
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_smoking_comparison_limit1.5.pdf"), width = 15 , height = 10)
+print(p_knit)
+dev.off()
+
+p_knit
+```
+
+```{r save alcohol res}
+df_res_alcohol <- map_dfr(ls_fit_alcohol, "summary")
+print(df_res_alcohol)
+
+df_res_alcohol %>% 
+  write_tsv(str_glue("{outdir_table}/C-CAT_survival_OSfromCGP_alcohol_comparison.tsv"))
+
+df_res_alcohol %>% 
+  filter(cancertype == "All") %>% 
+  glimpse()
+```
+
+```{r alcohol HR fig}
+cancertype_order_alcohol <- df_res_alcohol %>% 
+  arrange(-hr_coxph) %>%
+  pull(cancertype) %>% 
+  setdiff(c("All")) %>% 
+  c("All", " ", .)
+
+hr_log2_limit <- 1.5
+label_offset <- 0.22
+
+p_knit <- df_res_alcohol %>% 
+  mutate(cancertype = factor(cancertype, levels = rev(cancertype_order_alcohol))) %>%
+  mutate(log2hr = log2(hr_coxph),
+         log2conflow = log2(hr_coxph_conf_low),
+         log2confhigh = log2(hr_coxph_conf_high)) %>%
+  mutate(is_trunc_low  = log2conflow  < -hr_log2_limit,
+         is_trunc_high = log2confhigh >  hr_log2_limit,
+         log2conflow_plot  = pmax(log2conflow,  -hr_log2_limit),
+         log2confhigh_plot = pmin(log2confhigh,  hr_log2_limit)) %>%
+  mutate(is_sig = if_else(pval_coxph < 0.05, "TRUE", "FALSE")) %>%
+  mutate(true_label = str_glue("({scales::label_comma()(true_num)})")) %>%
+  mutate(false_label = str_glue("({scales::label_comma()(false_num)})")) %>%
+  ggplot(aes(x = cancertype, y = log2hr, ymin = log2conflow_plot, ymax = log2confhigh_plot)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50", linewidth = 0.8) +
+  geom_errorbar(aes(color = is_sig), width = 0.5) +
+  geom_segment(data = ~ dplyr::filter(.x, is_trunc_low),
+               aes(x = cancertype, xend = cancertype,
+                   y = -hr_log2_limit + 0.15, yend = -hr_log2_limit, color = is_sig),
+               arrow = arrow(length = unit(0.15, "cm"), type = "open"),
+               inherit.aes = FALSE, show.legend = FALSE) +
+  geom_segment(data = ~ dplyr::filter(.x, is_trunc_high),
+               aes(x = cancertype, xend = cancertype,
+                   y = hr_log2_limit - 0.15, yend = hr_log2_limit, color = is_sig),
+               arrow = arrow(length = unit(0.15, "cm"), type = "open"),
+               inherit.aes = FALSE, show.legend = FALSE) +
+  geom_point(aes(color = is_sig), size = 3) +
+  geom_text(aes(x = cancertype, y =  hr_log2_limit + label_offset, label = true_label),
+            color = "black", size = 3) +
+  geom_text(aes(x = cancertype, y = -hr_log2_limit - label_offset, label = false_label),
+            color = "black", size = 3) +
+  scale_color_manual(values = c("TRUE" = "red", "FALSE" = "black")) +
+  scale_x_discrete(drop = FALSE,
+                   labels = ~ if_else(.x == "All", "Entire cohort", .x)) +
+  scale_y_continuous(breaks = seq(-hr_log2_limit, hr_log2_limit, by = 0.5),
+                     limits = c(-hr_log2_limit, hr_log2_limit),
+                     oob = scales::oob_keep,
+                     expand = expansion(mult = 0.03)) +
+  coord_flip(clip = "off") +
+  xlab(NULL) +
+  ylab(expression(log[2] * "(hazard ratio)")) +
+  theme(aspect.ratio = 5/2,
+        legend.position = "none",
+        axis.line.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.y = element_text(margin = margin(r = 45)),
+        plot.margin = margin(t = 5.5, r = 50, b = 5.5, l = 5.5))
+
+pdf(str_glue("{outdir_pdf}/C-CAT_survival_OSfromCGP_alcohol_comparison_limit1.5.pdf"), width = 15 , height = 10)
+print(p_knit)
+dev.off()
+
+p_knit
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

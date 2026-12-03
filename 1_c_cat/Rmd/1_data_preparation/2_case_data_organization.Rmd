@@ -1,0 +1,183 @@
+---
+title: "Case data organization"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(readxl)
+```
+
+```{r make directory}
+dir.create("result/table/data_preparation/case", showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r preparation}
+organ_names <- list.files("../../../ccat_data/ver20251219/",
+                          full.names = FALSE, recursive = FALSE)
+organ_names <- setdiff(organ_names, "md5sum.txt")
+organ_names[1:3]
+
+case_colnames_df <- read_xlsx("data/colnames_ver202512.xlsx", "case")
+head(case_colnames_df)
+
+case_cols <- case_colnames_df
+case_cols["coltypes"][case_cols["coltypes"] == "character"] <- "c"
+case_cols["coltypes"][case_cols["coltypes"] == "numeric"] <- "n"
+case_cols["coltypes"][case_cols["coltypes"] == "logical"] <- "l"
+case_cols["coltypes"][case_cols["coltypes"] == "date"] <- "D"
+case_cols_collapsed <- paste(case_cols$coltypes, collapse = "")
+
+patient_columns <- case_colnames_df %>% 
+  filter(Patient_columns) %>%
+  dplyr::select(colnames_ys)
+double_multiple_columns <- case_colnames_df %>% 
+  filter(Double_multiple_columns) %>%
+  dplyr::select(colnames_ys)
+FH_columns <- case_colnames_df %>% 
+  filter(FH_columns) %>% 
+  dplyr::select(colnames_ys)
+metastasis_columns <- case_colnames_df %>% 
+  filter(Metastasis_columns) %>% 
+  dplyr::select(colnames_ys)
+biomarker_columns <- case_colnames_df %>% 
+  filter(Biomarker_columns) %>%
+  dplyr::select(colnames_ys)
+pre_treatment_columns <- case_colnames_df %>% 
+  filter(Pre_treatment_columns) %>%
+  dplyr::select(colnames_ys)
+post_treatment_columns <- case_colnames_df %>% 
+  filter(Post_treatment_columns) %>%
+  dplyr::select(colnames_ys)
+prognosis_columns <- case_colnames_df %>% 
+  filter(Prognosis_columns) %>%
+  dplyr::select(colnames_ys)
+```
+
+```{r analysis, warning=FALSE, message=FALSE}
+for (organ in organ_names) {
+  files <- list.files(str_c("../../../ccat_data/ver20251219/", organ, "/"),
+                      pattern = "^case.*\\.csv$", 
+                      full.names = TRUE, 
+                      recursive = TRUE)
+  case_data <- lapply(files, 
+                      function(file) 
+                        read_csv(file, 
+                                 locale = locale(encoding = "Shift-JIS"), 
+                                 col_types = case_cols_collapsed))
+  
+  patient_data <- list()
+  double_multiple_data <- list()
+  FH_data <- list()
+  metastasis_data <- list()
+  biomarker_data <- list()
+  pre_treatment_data <- list()
+  post_treatment_data <- list()
+  prognosis_data <- list()
+  
+  for (i in 1:length(case_data)) {
+    if (all(colnames(case_data[[i]]) != case_colnames_df$names_EN)) {
+      stop("Column names do not match")
+    }
+    colnames(case_data[[i]]) <- case_colnames_df$colnames_ys
+    
+    patient_data[[i]] <- case_data[[i]] %>%
+      dplyr::select(patient_columns$colnames_ys) %>% 
+      unique()
+    double_multiple_data[[i]] <- case_data[[i]] %>%
+      dplyr::select(double_multiple_columns$colnames_ys) %>% 
+      unique()
+    FH_data[[i]] <- case_data[[i]] %>%
+      dplyr::select(FH_columns$colnames_ys) %>% 
+      unique()    
+    metastasis_data[[i]] <- case_data[[i]] %>% 
+      dplyr::select(metastasis_columns$colnames_ys) %>% 
+      unique()    
+    biomarker_data[[i]] <- case_data[[i]] %>% 
+      dplyr::select(biomarker_columns$colnames_ys) %>% 
+      unique()
+    pre_treatment_data[[i]] <- case_data[[i]] %>% 
+      dplyr::select(pre_treatment_columns$colnames_ys) %>% 
+      unique() 
+    post_treatment_data[[i]] <- case_data[[i]] %>%
+      dplyr::select(post_treatment_columns$colnames_ys) %>% 
+      unique()
+    prognosis_data[[i]] <- case_data[[i]] %>%
+      dplyr::select(prognosis_columns$colnames_ys) %>% 
+      unique()
+  }
+  
+  patient_data <- bind_rows(patient_data)
+  double_multiple_data <- bind_rows(double_multiple_data)
+  FH_data <- bind_rows(FH_data)
+  metastasis_data <- bind_rows(metastasis_data)
+  biomarker_data <- bind_rows(biomarker_data)
+  pre_treatment_data <- bind_rows(pre_treatment_data)
+  post_treatment_data <- bind_rows(post_treatment_data)
+  prognosis_data <- bind_rows(prognosis_data)
+  rm(case_data)
+  
+  dir.create(str_c("result/table/data_preparation/case/", organ), showWarnings = FALSE, recursive = TRUE)
+  
+  nonF1_df <- patient_data %>% 
+    filter(Panel_name != "FoundationOne CDx")
+  
+  if (nrow(nonF1_df) > 0) {
+    print(organ)
+    nonF1_df %>% 
+      dplyr::select(panel_name, Tumor_Sample_Barcode) %>% 
+      unique() %>% 
+      print()
+    stop("There are non-FoundationOne data.")
+  }
+  
+  nonF1_path <- str_c("result/table/data_preparation/report/", organ, "/non_FoundationOne_data.csv")
+  
+  if (file.exists(nonF1_path)) {
+    tmp <- read_csv(nonF1_path)
+    patient_data <- patient_data %>% 
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+    double_multiple_data <- double_multiple_data %>%
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+    FH_data <- FH_data %>%
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+    metastasis_data <- metastasis_data %>%
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+    biomarker_data <- biomarker_data %>%
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+    pre_treatment_data <- pre_treatment_data %>%
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+    post_treatment_data <- post_treatment_data %>%
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+    prognosis_data <- prognosis_data %>%
+      filter(!Tumor_Sample_Barcode %in% tmp$Tumor_Sample_Barcode)
+  }
+  
+  patient_data %>% 
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/patient_data.csv"), na = "")
+  double_multiple_data %>%
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/double_multiple_data.csv"), na = "")
+  FH_data %>%
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/FH_data.csv"), na = "")
+  metastasis_data %>%
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/metastasis_data.csv"), na = "")
+  biomarker_data %>%
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/biomarker_data.csv"), na = "")
+  pre_treatment_data %>%
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/pre_treatment_data.csv"), na = "")
+  post_treatment_data %>%
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/post_treatment_data.csv"), na = "")
+  prognosis_data %>%
+    write_excel_csv(str_c("result/table/data_preparation/case/", organ, "/prognosis_data.csv"), na = "")
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

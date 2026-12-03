@@ -1,0 +1,465 @@
+---
+title: "Driver CNA enrichment plot"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+library(ggrepel)
+library(DescTools)
+library(writexl)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+
+source("R/panel_grid.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/CNA"
+outdir_pdf <- "result/pdf/analysis/CNA"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+all_cancertypes_fct <- read_tsv("data/cancertype_fct_v2.tsv", col_names = "cancertype") %>%
+  pull(cancertype) %>% 
+  intersect(unique(patient_data$cancertype_CCAT))
+
+df_CNA <- read_csv("result/table/data_preparation/merged/merged_CNV_data.csv", na = c("", "NA", ".")) %>%
+  mutate(CNA_type = case_when(
+    Alt == "Amplification" ~ str_glue("{Gene} amp"),
+    Alt == "Deletion" ~ str_glue("{Gene} del")
+  )) %>%
+  filter(Tumor_Sample_Barcode %in% patient_data$Tumor_Sample_Barcode)
+
+df_driverCNA <- read_tsv("result/table/driver_list/driver_CNA_genes.tsv")
+```
+
+```{r read multivariate result}
+df_enrichment_merged <- read_tsv(str_glue("{outdir_table}/driver_CNA_enrichment_multivariate.tsv"))
+```
+
+```{r driver CNA count barplot}
+driver_pair_num <- df_driverCNA %>% 
+  filter(cancertype %in% all_cancertypes_fct) %>%
+  nrow()
+
+df_driverCNA %>% 
+  filter(cancertype %in% all_cancertypes_fct) %>%
+  count(cancertype) %>%
+  complete(cancertype = all_cancertypes_fct, fill = list(n = 0)) %>% 
+  mutate(cancertype = factor(cancertype, levels = all_cancertypes_fct)) %>%
+  ggplot(aes(x = cancertype, y = n)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Cancer type", y = "Number of driver CNAs", caption = str_glue("Total pairs: {driver_pair_num}")) +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5), 
+        aspect.ratio = 1/6,
+        axis.title.y = element_text(size = 7))
+ggsave(str_glue("{outdir_pdf}/num_driver_CNA_per_cancertype.pdf"), width = 5, height = 5)
+```
+
+```{r plot function}
+CNAStatsSmoking <- function(mycancertype, myCNAtypes) {
+
+  ever_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    pull(Tumor_Sample_Barcode)
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode)
+
+  alt_ever_samples <- df_CNA %>%
+    filter(Tumor_Sample_Barcode %in% ever_samples) %>%
+    filter(CNA_type %in% myCNAtypes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_never_samples <- df_CNA %>%
+    filter(Tumor_Sample_Barcode %in% never_samples) %>%
+    filter(CNA_type %in% myCNAtypes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+
+  contingency_table <- matrix(
+    c(alt_ever_samples,  length(ever_samples)  - alt_ever_samples,
+      alt_never_samples, length(never_samples) - alt_never_samples),
+    nrow = 2, byrow = TRUE
+  )
+  colnames(contingency_table) <- c("Altered", "Not altered")
+  rownames(contingency_table) <- c("Ever", "Never")
+  fisher_test <- fisher.test(contingency_table)
+
+  tibble(
+    alteration       = myCNAtypes,
+    cancertype       = mycancertype,
+    n_ever_2group    = length(ever_samples),
+    alt_ever_2group  = alt_ever_samples,
+    n_never_2group   = length(never_samples),
+    alt_never_2group = alt_never_samples,
+    fisher_OR        = unname(fisher_test$estimate),
+    fisher_P         = fisher_test$p.value
+  )
+}
+
+PlotCNAsSamplesSmoking <- function(mycancertype, myCNAtypes, ylim, ybreak) {
+
+  stats <- CNAStatsSmoking(mycancertype, myCNAtypes)
+
+  df_samples <- tibble(
+    smoking = factor(c("Never", "Ever"), levels = c("Never", "Ever")),
+    num_samples = c(stats$n_never_2group, stats$n_ever_2group),
+    alt_samples = c(stats$alt_never_2group, stats$alt_ever_2group)
+  ) %>%
+    mutate(frac = alt_samples/num_samples)
+
+  df_samples %>%
+    ggplot(aes(x = smoking, y = frac, fill = smoking)) +
+    scale_fill_manual(values = Smoking2groups_colors) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("({alt_samples}/{num_samples})")), vjust = -0.5) +
+    scale_y_continuous(limits = c(0, ylim), expand = c(0, 0), breaks = seq(0, ylim, ybreak)) +
+    labs(x = "Smoking status", y = "Fraction of cases with CNAs",
+         title = str_glue("{myCNAtypes} in {mycancertype}"),
+         subtitle = str_glue("OR = {sprintf('%.2f', stats$fisher_OR)} (P = {sprintf('%.1e', stats$fisher_P)})")) +
+    theme(aspect.ratio = 3/2,
+          legend.position = "none",
+          plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10))
+}
+
+CNAStatsPackyear <- function(mycancertype, myCNAtypes) {
+
+  more20_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    filter(packyear >= 20) %>%
+    pull(Tumor_Sample_Barcode)
+  less20_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    filter(packyear < 20) %>%
+    pull(Tumor_Sample_Barcode)
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode)
+
+  alt_more20_samples <- df_CNA %>%
+    filter(Tumor_Sample_Barcode %in% more20_samples) %>%
+    filter(CNA_type %in% myCNAtypes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_less20_samples <- df_CNA %>%
+    filter(Tumor_Sample_Barcode %in% less20_samples) %>%
+    filter(CNA_type %in% myCNAtypes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_never_samples <- df_CNA %>%
+    filter(Tumor_Sample_Barcode %in% never_samples) %>%
+    filter(CNA_type %in% myCNAtypes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+
+  contingency_table <- matrix(
+    c(alt_never_samples,  length(never_samples)  - alt_never_samples,
+      alt_less20_samples, length(less20_samples) - alt_less20_samples,
+      alt_more20_samples, length(more20_samples) - alt_more20_samples),
+    nrow = 3, byrow = TRUE
+  )
+  colnames(contingency_table) <- c("Altered", "Not altered")
+  rownames(contingency_table) <- c("Never", "Less_20", "More_20")
+  res <- CochranArmitageTest(contingency_table)
+
+  tibble(
+    alteration = myCNAtypes,
+    cancertype = mycancertype,
+    n_never    = length(never_samples),
+    alt_never  = alt_never_samples,
+    n_light    = length(less20_samples),
+    alt_light  = alt_less20_samples,
+    n_heavy    = length(more20_samples),
+    alt_heavy  = alt_more20_samples,
+    trend_z    = unname(res$statistic),
+    trend_P    = res$p.value
+  ) %>%
+    mutate(frac_never = alt_never/n_never,
+           frac_light = alt_light/n_light,
+           frac_heavy = alt_heavy/n_heavy)
+}
+
+PlotCNAsPackyear <- function(mycancertype, myCNAtypes, ylim, ybreak) {
+
+  stats <- CNAStatsPackyear(mycancertype, myCNAtypes)
+
+  df_samples <- tibble(
+    smoking2 = factor(c("Never", "Light", "Heavy"), levels = c("Never", "Light", "Heavy")),
+    num_samples = c(stats$n_never, stats$n_light, stats$n_heavy),
+    alt_samples = c(stats$alt_never, stats$alt_light, stats$alt_heavy)
+  ) %>%
+    mutate(frac = alt_samples/num_samples)
+
+  df_samples %>%
+    ggplot(aes(x = smoking2, y = frac, fill = smoking2)) +
+    scale_fill_manual(values = Smoking3groups_colors) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("({alt_samples}/{num_samples})")), vjust = -0.5, size = 3) +
+    scale_y_continuous(limits = c(0, ylim), expand = c(0, 0), breaks = seq(0, ylim, ybreak)) +
+    labs(x = "Smoking status", y = "Fraction of cases with CNAs",
+         title = str_glue("{myCNAtypes} in {mycancertype}"),
+         subtitle = str_glue("P = {sprintf('%.1e', stats$trend_P)}")) +
+    theme(aspect.ratio = 3/2,
+          legend.position = "none",
+          plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10))
+}
+
+PlotCNAsSamplesAlcohol <- function(mycancertype, myCNAtypes, ylim, ybreak) {
+
+  excessive_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Alcohol == 1) %>%
+    pull(Tumor_Sample_Barcode)
+  non_excessive_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Alcohol == 0) %>%
+    pull(Tumor_Sample_Barcode)
+
+  alt_excessive_samples <- df_CNA %>%
+    filter(Tumor_Sample_Barcode %in% excessive_samples) %>%
+    filter(CNA_type %in% myCNAtypes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_non_excessive_samples <- df_CNA %>%
+    filter(Tumor_Sample_Barcode %in% non_excessive_samples) %>%
+    filter(CNA_type %in% myCNAtypes) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+
+  df_samples <- tibble(
+    Alcohol = c("TRUE", "FALSE"),
+    num_samples = c(length(excessive_samples), length(non_excessive_samples)),
+    alt_samples = c(alt_excessive_samples, alt_non_excessive_samples)
+  ) %>% 
+    mutate(frac = alt_samples/num_samples)
+
+  contingency_table <- c(
+    alt_excessive_samples, length(excessive_samples) - alt_excessive_samples,
+    alt_non_excessive_samples, length(non_excessive_samples) - alt_non_excessive_samples
+  )
+  contingency_table <- matrix(contingency_table, nrow = 2, byrow = TRUE)
+  colnames(contingency_table) <- c("Altered", "Not altered")
+  rownames(contingency_table) <- c("Excessive", "Non_excessive")
+  fisher_test <- fisher.test(contingency_table)
+  odds_ratio <- fisher_test$estimate
+  p_value <- fisher_test$p.value
+
+  df_samples %>% 
+    mutate(Alcohol = factor(Alcohol, levels = c("FALSE", "TRUE"))) %>%
+    ggplot(aes(x = Alcohol, y = frac, fill = Alcohol)) +
+    scale_fill_manual(values = Alcohol_colors) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("({alt_samples}/{num_samples})")), vjust = -0.5) +
+    scale_y_continuous(limits = c(0, ylim), expand = c(0, 0), breaks = seq(0, ylim, ybreak)) +
+    labs(x = "Alcohol status", y = "Fraction of cases with CNAs",
+         title = str_glue("{myCNAtypes} in {mycancertype}"),
+         subtitle = str_glue("Unadjusted Fisher OR = {sprintf('%.2f', odds_ratio)} (Fisher P = {sprintf('%.1e', p_value)})")) +
+    theme(aspect.ratio = 3/2,
+          legend.position = "none",
+          plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10))
+}
+```
+
+```{r significant combinations}
+cancertype_order <- c("LUAD", "LNET", "LUSC", "HNSC", "PAAD", "CUP", "GAC", "SACA", "ESCC", "COAD", "APAD", "SBC", "CESC")
+cancertype_levels <- c(cancertype_order,
+                       sort(setdiff(unique(df_enrichment_merged$cancertype), cancertype_order)))
+
+df_sig_smoking <- df_enrichment_merged %>% 
+  mutate(is_sig_label = case_when(
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage >= 2^0.5 ~ "ever",
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage <= 2^-0.5 ~ "never",
+    TRUE ~ "not_sig"
+  )) %>%
+  filter(is_sig_label != "not_sig") %>%
+  mutate(
+    everfrac  = num_samples_alt_ever  / (num_samples_alt_ever  + num_samples_wt_ever),
+    neverfrac = num_samples_alt_never / (num_samples_alt_never + num_samples_wt_never)
+  ) %>%
+  mutate(reffrac = if_else(is_sig_label == "ever", everfrac, neverfrac)) %>%
+  mutate(reffrac = if_else(is.na(reffrac), 0, reffrac)) %>%
+  mutate(ylimit = case_when(
+    reffrac < 0.2 ~ 0.2,
+    reffrac < 0.5 ~ 0.5,
+    reffrac >= 0.5 ~ 1
+  )) %>%
+  mutate(cancertype = factor(cancertype, levels = cancertype_levels)) %>%
+  arrange(is_sig_label, cancertype, -reffrac)
+
+df_up   <- df_sig_smoking %>% filter(is_sig_label == "ever")
+df_down <- df_sig_smoking %>% filter(is_sig_label == "never")
+
+print(str_glue("UP (ever-enriched): {nrow(df_up)} / DOWN (never-enriched): {nrow(df_down)}"))
+
+df_up %>%
+  write_tsv(str_glue("{outdir_table}/significant_up_CNA_combinations.tsv"))
+df_down %>%
+  write_tsv(str_glue("{outdir_table}/significant_down_CNA_combinations.tsv"))
+```
+
+```{r plot smoking up}
+ls_p_2groups_up <- list()
+ls_p_packyear_up <- list()
+
+for (i in seq_len(nrow(df_up))) {
+  CNAtype_i <- df_up$CNA_type[i]
+  gene_name <- str_replace_all(CNAtype_i, " ", "_")
+  cancer_i <- as.character(df_up$cancertype[i])
+  ylim <- df_up$ylimit[i]
+  ls_p_2groups_up[[i]] <- PlotCNAsSamplesSmoking(cancer_i, CNAtype_i, ylim = ylim, ybreak = 0.1)
+  ls_p_packyear_up[[i]] <- PlotCNAsPackyear(cancer_i, CNAtype_i, ylim = ylim, ybreak = 0.1)
+}
+
+if (length(ls_p_2groups_up) > 0) {
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_2groups_up, outdir_pdf, "CNA_fraction_packyear_UP_combination.pdf",
+    title = "Samples with CNA (2-group comparison)",
+    subtitle = "Unadjusted Fisher exact test (OR, P)"
+  )
+
+  print(ls_p_2groups_up)
+
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_packyear_up, outdir_pdf, "CNA_fraction_packyear_UP_packyear.pdf",
+    title = "Samples with CNA (Pack-year comparison)",
+    subtitle = "Unadjusted Cochran-Armitage trend test (P). Light: Ever, <20 pack-year; Heavy: Ever, >=20 pack-year"
+  )
+
+  print(ls_p_packyear_up)
+} else {
+  print("UP (ever-enriched) の組み合わせが 0 件のため、図を作成しませんでした")
+}
+```
+
+```{r plot smoking down}
+ls_p_2groups_down <- list()
+ls_p_packyear_down <- list()
+
+for (i in seq_len(nrow(df_down))) {
+  CNAtype_i <- df_down$CNA_type[i]
+  gene_name <- str_replace_all(CNAtype_i, " ", "_")
+  cancer_i <- as.character(df_down$cancertype[i])
+  ylim <- df_down$ylimit[i]
+  ls_p_2groups_down[[i]] <- PlotCNAsSamplesSmoking(cancer_i, CNAtype_i, ylim = ylim, ybreak = 0.1)
+  ls_p_packyear_down[[i]] <- PlotCNAsPackyear(cancer_i, CNAtype_i, ylim = ylim, ybreak = 0.1)
+}
+
+if (length(ls_p_2groups_down) > 0) {
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_2groups_down, outdir_pdf, "CNA_fraction_packyear_DOWN_combination.pdf",
+    title = "Samples with CNA (2-group comparison)",
+    subtitle = "Unadjusted Fisher exact test (OR, P)"
+  )
+
+  print(ls_p_2groups_down)
+
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_packyear_down, outdir_pdf, "CNA_fraction_packyear_DOWN_packyear.pdf",
+    title = "Samples with CNA (Pack-year comparison)",
+    subtitle = "Unadjusted Cochran-Armitage trend test (P). Light: Ever, <20 pack-year; Heavy: Ever, >=20 pack-year"
+  )
+
+  print(ls_p_packyear_down)
+} else {
+  print("DOWN (never-enriched) の組み合わせが 0 件のため、図を作成しませんでした")
+}
+```
+
+```{r figure subtitle stats table}
+df_figure_pairs <- bind_rows(df_up, df_down) %>%
+  mutate(cancertype = as.character(cancertype))
+
+if (nrow(df_figure_pairs) > 0) {
+  ls_figure_stats <- vector("list", nrow(df_figure_pairs))
+  for (i in seq_len(nrow(df_figure_pairs))) {
+    CNAtype_i <- df_figure_pairs$CNA_type[i]
+    cancer_i  <- df_figure_pairs$cancertype[i]
+    ls_figure_stats[[i]] <- bind_cols(
+      CNAStatsPackyear(cancer_i, CNAtype_i),
+      CNAStatsSmoking(cancer_i, CNAtype_i) %>% dplyr::select(-alteration, -cancertype),
+      tibble(
+        enriched_in           = df_figure_pairs$is_sig_label[i],
+        OR_smoking_multivar   = df_figure_pairs$OR_smoking_multivar_alcsmkage[i],
+        qval_smoking_multivar = df_figure_pairs$qval_all_smoking_multivar_alcsmkage[i]
+      )
+    )
+  }
+
+  df_figure_stats <- bind_rows(ls_figure_stats) %>%
+    mutate(trend_P_label   = sprintf("%.1e", trend_P),
+           fisher_OR_label = sprintf("%.2f", fisher_OR),
+           fisher_P_label  = sprintf("%.1e", fisher_P)) %>%
+    dplyr::select(alteration, cancertype, enriched_in,
+                  n_never, alt_never, frac_never,
+                  n_light, alt_light, frac_light,
+                  n_heavy, alt_heavy, frac_heavy,
+                  trend_z, trend_P, trend_P_label,
+                  n_ever_2group, alt_ever_2group, n_never_2group, alt_never_2group,
+                  fisher_OR, fisher_OR_label, fisher_P, fisher_P_label,
+                  OR_smoking_multivar, qval_smoking_multivar)
+
+  df_figure_stats %>%
+    write_tsv(str_glue("{outdir_table}/figure_subtitle_stats_CNA.tsv"))
+
+  print(df_figure_stats)
+} else {
+  print("有意な組み合わせが 0 件のため、figure_subtitle_stats_CNA.tsv は作成しませんでした")
+}
+```
+
+```{r plot alcohol}
+df_up_alc <- df_enrichment_merged %>% 
+  filter(qval_all_alcohol_multivar_alcsmkage < 0.05 & OR_alcohol_multivar_alcsmkage >= 2^0.5)
+
+print(str_glue("Alcohol-enriched combinations: {nrow(df_up_alc)}"))
+
+for (i in seq_len(nrow(df_up_alc))) {
+  CNAtype_i <- df_up_alc$CNA_type[i]
+  gene_name <- str_replace_all(CNAtype_i, " ", "_")
+  cancer_i <- df_up_alc$cancertype[i]
+  ylim <- if_else(CNAtype_i == "ERBB2 amp", 0.5, 1)
+  p1 <- PlotCNAsSamplesAlcohol(cancer_i, CNAtype_i, ylim = ylim, ybreak = 0.2)
+  print(p1)
+  ggsave(str_glue("{outdir_pdf}/{gene_name}_{cancer_i}_alcohol.pdf"), plot = p1, width = 4, height = 4)
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

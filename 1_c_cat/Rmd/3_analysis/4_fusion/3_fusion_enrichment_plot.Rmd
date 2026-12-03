@@ -1,0 +1,374 @@
+---
+title: "Driver fusion enrichment plot 2"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(broom)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+library(ggrepel)
+library(DescTools)
+library(writexl)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+
+source("R/panel_grid.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/fusion"
+outdir_pdf <- "result/pdf/analysis/fusion"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+all_cancertypes_fct <- read_tsv("data/cancertype_fct_v2.tsv", col_names = "cancertype") %>%
+  pull(cancertype) %>%
+  intersect(unique(patient_data$cancertype_CCAT))
+
+df_fusion <- read_tsv("result/table/data_preparation/merged/merged_fusion_data_in_majorcancertypes.tsv") %>% 
+  filter(is_mitel == TRUE) 
+
+df_driver_fusion <- read_tsv("result/table/driver_list/driver_fusion_genes.tsv")
+```
+
+```{r read multivariate result}
+df_enrichment_merged <- read_tsv(str_glue("{outdir_table}/driver_fusion_enrichment_multivariate.tsv"))
+```
+
+```{r driver fusion count barplot}
+df_driver_fusion %>% 
+  filter(cancertype %in% all_cancertypes_fct) %>%
+  count(cancertype) %>%
+  complete(cancertype = all_cancertypes_fct, fill = list(n = 0)) %>% 
+  mutate(cancertype = factor(cancertype, levels = all_cancertypes_fct)) %>%
+  ggplot(aes(x = cancertype, y = n)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Cancer type", y = "Number of driver fusion genes") +
+  scale_y_continuous(expand = c(0, 0)) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5), 
+        aspect.ratio = 1/6,
+        axis.title.y = element_text(size = 7))
+ggsave(str_glue("{outdir_pdf}/num_driver_fusion_genes_per_cancertype.pdf"), width = 5, height = 5)
+```
+
+```{r plot function}
+FusionStatsSmoking <- function(mycancertype, mygene) {
+
+  ever_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    pull(Tumor_Sample_Barcode)
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode)
+
+  alt_ever_samples <- df_fusion %>%
+    filter(Tumor_Sample_Barcode %in% ever_samples) %>%
+    filter(gene1_fct == mygene | gene2_fct == mygene) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_never_samples <- df_fusion %>%
+    filter(Tumor_Sample_Barcode %in% never_samples) %>%
+    filter(gene1_fct == mygene | gene2_fct == mygene) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+
+  contingency_table <- matrix(
+    c(alt_ever_samples,  length(ever_samples)  - alt_ever_samples,
+      alt_never_samples, length(never_samples) - alt_never_samples),
+    nrow = 2, byrow = TRUE
+  )
+  colnames(contingency_table) <- c("Altered", "Not altered")
+  rownames(contingency_table) <- c("Ever", "Never")
+  fisher_test <- fisher.test(contingency_table)
+
+  tibble(
+    alteration       = mygene,
+    cancertype       = mycancertype,
+    n_ever_2group    = length(ever_samples),
+    alt_ever_2group  = alt_ever_samples,
+    n_never_2group   = length(never_samples),
+    alt_never_2group = alt_never_samples,
+    fisher_OR        = unname(fisher_test$estimate),
+    fisher_P         = fisher_test$p.value
+  )
+}
+
+PlotFusionFractionBySmoking <- function(mycancertype, mygene, ylim, ybreak) {
+
+  stats <- FusionStatsSmoking(mycancertype, mygene)
+
+  df_samples <- tibble(
+    smoking = factor(c("Never", "Ever"), levels = c("Never", "Ever")),
+    num_samples = c(stats$n_never_2group, stats$n_ever_2group),
+    alt_samples = c(stats$alt_never_2group, stats$alt_ever_2group)
+  ) %>%
+    mutate(frac = alt_samples/num_samples)
+
+  df_samples %>%
+    ggplot(aes(x = smoking, y = frac, fill = smoking)) +
+    scale_fill_manual(values = Smoking2groups_colors) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("({alt_samples}/{num_samples})")), vjust = -0.5) +
+    scale_y_continuous(limits = c(0, ylim), expand = c(0, 0), breaks = seq(0, ylim, ybreak)) +
+    labs(x = "Smoking status", y = "Fraction of cases with fusions",
+         title = str_glue("{mygene} in {mycancertype}"),
+         subtitle = str_glue("OR = {sprintf('%.2f', stats$fisher_OR)} (P = {sprintf('%.1e', stats$fisher_P)})")) +
+    theme(aspect.ratio = 3/2,
+          legend.position = "none",
+          plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10))
+}
+
+FusionStatsPackyear <- function(mycancertype, mygene) {
+
+  more20_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    filter(packyear >= 20) %>%
+    pull(Tumor_Sample_Barcode)
+  less20_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    filter(packyear < 20) %>%
+    pull(Tumor_Sample_Barcode)
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode)
+
+  alt_more20_samples <- df_fusion %>%
+    filter(Tumor_Sample_Barcode %in% more20_samples) %>%
+    filter(gene1_fct == mygene | gene2_fct == mygene) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_less20_samples <- df_fusion %>%
+    filter(Tumor_Sample_Barcode %in% less20_samples) %>%
+    filter(gene1_fct == mygene | gene2_fct == mygene) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+  alt_never_samples <- df_fusion %>%
+    filter(Tumor_Sample_Barcode %in% never_samples) %>%
+    filter(gene1_fct == mygene | gene2_fct == mygene) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique() %>%
+    length()
+
+  contingency_table <- matrix(
+    c(alt_never_samples,  length(never_samples)  - alt_never_samples,
+      alt_less20_samples, length(less20_samples) - alt_less20_samples,
+      alt_more20_samples, length(more20_samples) - alt_more20_samples),
+    nrow = 3, byrow = TRUE
+  )
+  colnames(contingency_table) <- c("Altered", "Not altered")
+  rownames(contingency_table) <- c("Never", "Less_20", "More_20")
+  res <- CochranArmitageTest(contingency_table)
+
+  tibble(
+    alteration = mygene,
+    cancertype = mycancertype,
+    n_never    = length(never_samples),
+    alt_never  = alt_never_samples,
+    n_light    = length(less20_samples),
+    alt_light  = alt_less20_samples,
+    n_heavy    = length(more20_samples),
+    alt_heavy  = alt_more20_samples,
+    trend_z    = unname(res$statistic),
+    trend_P    = res$p.value
+  ) %>%
+    mutate(frac_never = alt_never/n_never,
+           frac_light = alt_light/n_light,
+           frac_heavy = alt_heavy/n_heavy)
+}
+
+PlotFusionFractionByPackyear <- function(mycancertype, mygene, ylim, ybreak) {
+
+  stats <- FusionStatsPackyear(mycancertype, mygene)
+
+  df_samples <- tibble(
+    smoking2 = factor(c("Never", "Light", "Heavy"), levels = c("Never", "Light", "Heavy")),
+    num_samples = c(stats$n_never, stats$n_light, stats$n_heavy),
+    alt_samples = c(stats$alt_never, stats$alt_light, stats$alt_heavy)
+  ) %>%
+    mutate(frac = alt_samples/num_samples)
+
+  df_samples %>%
+    ggplot(aes(x = smoking2, y = frac, fill = smoking2)) +
+    scale_fill_manual(values = Smoking3groups_colors) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = str_glue("({alt_samples}/{num_samples})")), vjust = -0.5, size = 3) +
+    scale_y_continuous(limits = c(0, ylim), expand = c(0, 0), breaks = seq(0, ylim, ybreak)) +
+    labs(x = "Smoking status", y = "Fraction of cases with fusions",
+         title = str_glue("{mygene} in {mycancertype}"),
+         subtitle = str_glue("P = {sprintf('%.1e', stats$trend_P)}")) +
+    theme(aspect.ratio = 3/2,
+          legend.position = "none",
+          plot.title = element_text(size = 12),
+          plot.subtitle = element_text(size = 10))
+}
+```
+
+```{r significant combinations}
+df_sig_smoking <- df_enrichment_merged %>% 
+  mutate(is_sig_label = case_when(
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage >= 2^0.5 ~ "ever",
+    qval_all_smoking_multivar_alcsmkage < 0.05 & OR_smoking_multivar_alcsmkage <= 2^-0.5 ~ "never",
+    TRUE ~ "not_sig"
+  )) %>%
+  filter(is_sig_label != "not_sig") %>%
+  mutate(
+    everfrac  = num_samples_alt_ever  / (num_samples_alt_ever  + num_samples_wt_ever),
+    neverfrac = num_samples_alt_never / (num_samples_alt_never + num_samples_wt_never)
+  ) %>%
+  mutate(reffrac = if_else(is_sig_label == "ever", everfrac, neverfrac)) %>%
+  mutate(reffrac = if_else(is.na(reffrac), 0, reffrac)) %>%
+  mutate(ylimit = case_when(
+    reffrac < 0.1 ~ 0.1,
+    reffrac < 0.2 ~ 0.2,
+    reffrac < 0.5 ~ 0.5,
+    reffrac >= 0.5 ~ 1
+  )) %>%
+  arrange(is_sig_label, cancertype, -reffrac)
+
+df_up   <- df_sig_smoking %>% filter(is_sig_label == "ever")
+df_down <- df_sig_smoking %>% filter(is_sig_label == "never")
+
+print(str_glue("UP (ever-enriched): {nrow(df_up)} / DOWN (never-enriched): {nrow(df_down)}"))
+
+df_up %>%
+  write_tsv(str_glue("{outdir_table}/significant_up_fusion_combinations.tsv"))
+df_down %>%
+  write_tsv(str_glue("{outdir_table}/significant_down_fusion_combinations.tsv"))
+```
+
+```{r plot smoking down}
+ls_p_2groups_down <- list()
+ls_p_packyear_down <- list()
+for (i in seq_len(nrow(df_down))) {
+  gene_i <- df_down$gene[i]
+  gene_name <- str_replace_all(gene_i, " ", "_")
+  cancer_i <- df_down$cancertype[i]
+  ylim <- df_down$ylimit[i]
+  ls_p_2groups_down[[i]] <- PlotFusionFractionBySmoking(cancer_i, gene_i, ylim = ylim, ybreak = ylim/2)
+  ls_p_packyear_down[[i]] <- PlotFusionFractionByPackyear(cancer_i, gene_i, ylim = ylim, ybreak = ylim/2)
+}
+
+if (length(ls_p_2groups_down) > 0) {
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_2groups_down, outdir_pdf, "fusion_fraction_packyear_DOWN_combination.pdf",
+    title = "Samples with fusion (2-group comparison)",
+    subtitle = "Unadjusted Fisher exact test (OR, P)"
+  )
+
+  print(p_knit)
+
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_packyear_down, outdir_pdf, "fusion_fraction_packyear_DOWN_packyear.pdf",
+    title = "Samples with fusion (Pack-year comparison)",
+    subtitle = "Unadjusted Cochran-Armitage trend test (P). Light: Ever, <20 pack-year; Heavy: Ever, >=20 pack-year"
+  )
+
+  print(p_knit)
+} else {
+  print("DOWN (never-enriched) の組み合わせが 0 件のため、図を作成しませんでした")
+}
+```
+
+```{r plot smoking up}
+ls_p_2groups_up <- list()
+ls_p_packyear_up <- list()
+for (i in seq_len(nrow(df_up))) {
+  gene_i <- df_up$gene[i]
+  gene_name <- str_replace_all(gene_i, " ", "_")
+  cancer_i <- df_up$cancertype[i]
+  ylim <- df_up$ylimit[i]
+  ls_p_2groups_up[[i]] <- PlotFusionFractionBySmoking(cancer_i, gene_i, ylim = ylim, ybreak = ylim/2)
+  ls_p_packyear_up[[i]] <- PlotFusionFractionByPackyear(cancer_i, gene_i, ylim = ylim, ybreak = ylim/2)
+}
+
+if (length(ls_p_2groups_up) > 0) {
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_2groups_up, outdir_pdf, "fusion_fraction_packyear_UP_combination.pdf",
+    title = "Samples with fusion (2-group comparison)",
+    subtitle = "Unadjusted Fisher exact test (OR, P)"
+  )
+  print(p_knit)
+
+  p_knit <- SaveWrappedPanelsPdf(
+    ls_p_packyear_up, outdir_pdf, "fusion_fraction_packyear_UP_packyear.pdf",
+    title = "Samples with fusion (Pack-year comparison)",
+    subtitle = "Unadjusted Cochran-Armitage trend test (P). Light: Ever, <20 pack-year; Heavy: Ever, >=20 pack-year"
+  )
+  print(p_knit)
+} else {
+  print("UP (ever-enriched) の組み合わせが 0 件のため、図を作成しませんでした")
+}
+```
+
+```{r figure subtitle stats table}
+df_figure_pairs <- bind_rows(df_up, df_down) %>%
+  mutate(cancertype = as.character(cancertype))
+
+if (nrow(df_figure_pairs) > 0) {
+  ls_figure_stats <- vector("list", nrow(df_figure_pairs))
+  for (i in seq_len(nrow(df_figure_pairs))) {
+    gene_i   <- df_figure_pairs$gene[i]
+    cancer_i <- df_figure_pairs$cancertype[i]
+    ls_figure_stats[[i]] <- bind_cols(
+      FusionStatsPackyear(cancer_i, gene_i),
+      FusionStatsSmoking(cancer_i, gene_i) %>% dplyr::select(-alteration, -cancertype),
+      tibble(
+        enriched_in           = df_figure_pairs$is_sig_label[i],
+        OR_smoking_multivar   = df_figure_pairs$OR_smoking_multivar_alcsmkage[i],
+        qval_smoking_multivar = df_figure_pairs$qval_all_smoking_multivar_alcsmkage[i]
+      )
+    )
+  }
+
+  df_figure_stats <- bind_rows(ls_figure_stats) %>%
+    mutate(trend_P_label   = sprintf("%.1e", trend_P),
+           fisher_OR_label = sprintf("%.2f", fisher_OR),
+           fisher_P_label  = sprintf("%.1e", fisher_P)) %>%
+    dplyr::select(alteration, cancertype, enriched_in,
+                  n_never, alt_never, frac_never,
+                  n_light, alt_light, frac_light,
+                  n_heavy, alt_heavy, frac_heavy,
+                  trend_z, trend_P, trend_P_label,
+                  n_ever_2group, alt_ever_2group, n_never_2group, alt_never_2group,
+                  fisher_OR, fisher_OR_label, fisher_P, fisher_P_label,
+                  OR_smoking_multivar, qval_smoking_multivar)
+
+  df_figure_stats %>%
+    write_tsv(str_glue("{outdir_table}/figure_subtitle_stats_fusion.tsv"))
+
+  print(df_figure_stats)
+} else {
+  print("有意な組み合わせが 0 件のため、figure_subtitle_stats_fusion.tsv は作成しませんでした")
+}
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

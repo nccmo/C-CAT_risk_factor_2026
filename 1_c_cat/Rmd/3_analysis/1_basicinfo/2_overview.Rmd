@@ -1,0 +1,249 @@
+---
+title: "Cohort Overview"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+library(ggrepel)
+library(ggpmisc)
+```
+
+```{r source}
+source("R/colors.R", local = TRUE)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/basicinfo"
+outdir_pdf <- "result/pdf/analysis/basicinfo"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in patient data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>%
+  dplyr::rename(cancertype_CCAT = major_gt300)
+```
+
+```{r cancer types}
+patient_data <- patient_data %>% 
+  mutate(smoking_group = factor(smoking_group, c("Never", "Ever"))) %>% 
+  mutate(alcohol_group = factor(alcohol_group, c("FALSE", "TRUE")))
+
+all_cancertypes <- sort(unique(patient_data$cancertype_CCAT))
+all_cancertypes_fct <- factor(all_cancertypes, levels = all_cancertypes)
+```
+
+```{r basic stat}
+print("Pack year distribution")
+summary(patient_data$packyear)
+
+print("Smoker frequency")
+patient_data %>% 
+  group_by(smoking_group) %>%
+  summarise(n = n()) %>%
+  mutate(fraction = n / sum(n)) %>%
+  ungroup() 
+
+print("Alcohol frequency")
+patient_data %>% 
+  group_by(alcohol_group) %>%
+  summarise(n = n()) %>%
+  mutate(fraction = n / sum(n)) %>%
+  ungroup()
+
+cancertype_fct_smoking <- patient_data %>% 
+  group_by(cancertype_CCAT) %>%
+  summarize(total = n(),
+            num_ever = sum(smoking_group == "Ever")) %>%
+  mutate(fraction_ever = num_ever / total) %>%
+  arrange(-fraction_ever) %>%
+  pull(cancertype_CCAT)
+
+cancertype_fct_alcohol <- patient_data %>% 
+  group_by(cancertype_CCAT) %>%
+  summarize(total = n(),
+            num_ever = sum(alcohol_group == "TRUE")) %>%
+  mutate(fraction_ever = num_ever / total) %>%
+  arrange(-fraction_ever) %>%
+  pull(cancertype_CCAT)
+
+tibble(cancertype_smoking = cancertype_fct_smoking) %>% 
+  write_tsv(str_glue("{outdir_table}/cancertype_fct_smoking.tsv"))
+tibble(cancertype_alcohol = cancertype_fct_alcohol) %>%
+  write_tsv(str_glue("{outdir_table}/cancertype_fct_alcohol.tsv"))
+```
+
+```{r smoker frequency in each cancer type}
+df_smoking_summary_by_cancertype <- patient_data %>% 
+  group_by(cancertype_CCAT) %>% 
+  summarize(total = n(),
+            num_pymore20 = sum(packyear >= 20, na.rm = TRUE),
+            num_pyless20 = sum(packyear < 20 & smoking_group == "Ever", na.rm = TRUE)) %>%
+  mutate(num_ever = num_pymore20 + num_pyless20,
+         num_never = total - num_ever) %>%
+  ungroup() %>% 
+  pivot_longer(cols = c(num_pymore20, num_pyless20, num_never),
+               names_to = "Smoking", values_to = "count") %>%
+  mutate(Smoking_status = recode(Smoking, num_pymore20 = "Ever (>=20 PY)", num_pyless20 = "Ever (<20 PY)", num_never = "Never"),
+         fraction = count / total) %>% 
+  dplyr::select(-Smoking)
+
+df_summary_smoking_all <- tibble(
+  total = nrow(patient_data),
+  num_ever_pymore20 = sum(patient_data$packyear >= 20, na.rm = TRUE),
+  num_ever_pyless20 = sum(patient_data$packyear < 20 & patient_data$smoking_group == "Ever", na.rm = TRUE),
+  num_ever = num_ever_pymore20 + num_ever_pyless20,
+  num_never = total - num_ever
+) %>% 
+  pivot_longer(cols = c(num_ever_pymore20, num_ever_pyless20, num_never),
+               names_to = "Smoking", values_to = "count") %>%
+  mutate(Smoking_status = recode(Smoking, num_ever_pymore20 = "Ever (>=20 PY)", num_ever_pyless20 = "Ever (<20 PY)", num_never = "Never"),
+         fraction = count / total) %>% 
+  dplyr::select(-Smoking)
+
+df_summary_smoking <- bind_rows(df_smoking_summary_by_cancertype, df_summary_smoking_all %>% mutate(cancertype_CCAT = "Entire cohort")) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = c("Entire cohort", cancertype_fct_smoking)))
+
+df_summary_smoking$cancertype_CCAT <- factor(df_summary_smoking$cancertype_CCAT, levels = c("Entire cohort", cancertype_fct_smoking))
+df_summary_smoking$Smoking_status <- factor(df_summary_smoking$Smoking_status, levels = c("Never", "Ever (<20 PY)", "Ever (>=20 PY)"))
+
+df_summary_smoking %>% 
+  write_tsv(str_glue("{outdir_table}/smoking_fraction_by_cancer_type.tsv"))
+```
+
+```{r smoker fig}
+frac_ever_smk_all <- df_summary_smoking %>% 
+  filter(cancertype_CCAT == "Entire cohort",
+         Smoking_status %in% c("Ever (>=20 PY)", "Ever (<20 PY)")) %>%
+  summarize(fraction = sum(fraction)) %>% 
+  pull(fraction)
+
+num_ever <- patient_data %>% 
+  filter(smoking_group == "Ever") %>%
+  nrow()
+
+p_smoking_fraction <- ggplot(df_summary_smoking %>% filter(!is.na(cancertype_CCAT), cancertype_CCAT != "NA")) +
+  geom_bar(aes(x = cancertype_CCAT, 
+               y = fraction,
+               fill = Smoking_status),
+           position = "stack",
+           stat = "identity") +
+  geom_hline(yintercept = frac_ever_smk_all, linetype = "dashed", color = "black") +
+  geom_text(aes(x = cancertype_CCAT,
+                y = 1.025,
+                label = total),
+            size = 3) +
+  scale_fill_manual(values = c("Never" = "#66C2A5", "Ever (<20 PY)" = "#FFB07C", "Ever (>=20 PY)" = "#E34A33")) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 1.05), breaks = seq(0, 1, by = 0.2)) +
+  labs(x = NULL, y = "Proportion of cases", fill = "Smoking",
+       title = "Smoking Fraction by Cancer Type",
+       caption = str_glue("Ever smokers: {num_ever} / {nrow(patient_data)}")) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 15),
+        axis.text.y = element_text(size = 15),
+        axis.title.x = element_blank(),
+        axis.title.y = element_text(size = 20),
+        aspect.ratio = 1/6)
+
+pdf(str_glue("{outdir_pdf}/smoking_fraction_by_cancer_type.pdf"), width = 12, height = 6)
+print(p_smoking_fraction)
+dev.off()
+
+p_smoking_fraction
+
+df_smoker_packyear_summary <- patient_data %>% 
+  group_by(cancertype_CCAT) %>%
+  mutate(total = n(),
+         num_ever = sum(smoking_group == "Ever")) %>%
+  mutate(ever_frac = num_ever / total) %>%  
+  ungroup() %>% 
+  filter(smoking_group == "Ever") %>%
+  group_by(cancertype_CCAT, total, num_ever, ever_frac) %>%
+  summarize(py_median = median(Smoking_year * Smoking_per_day / 20),
+            py_mean = mean(Smoking_year * Smoking_per_day / 20)) %>% 
+  ungroup()
+
+df_smoker_packyear_summary %>% 
+  write_tsv(str_glue("{outdir_table}/smoking_packyear_by_cancer_type.tsv"))
+```
+
+```{r drinker frequency in each cancer type}
+df_alcohol_summary_by_cancertype <- patient_data %>% 
+  group_by(cancertype_CCAT) %>% 
+  summarize(total = n(),
+            num_ever = sum(alcohol_group == "TRUE")) %>%
+  mutate(num_never = total - num_ever) %>% 
+  ungroup() %>% 
+  pivot_longer(cols = c(num_ever, num_never),
+               names_to = "Alcohol", values_to = "count") %>%
+  mutate(Alcohol_status = recode(Alcohol, num_ever = "TRUE", num_never = "FALSE"),
+         fraction = count / total)
+
+df_summary_alcohol_all <- tibble(
+  total = nrow(patient_data),
+  num_ever = sum(patient_data$alcohol_group == "TRUE"),
+  num_never = total - num_ever
+) %>% 
+  pivot_longer(cols = c(num_ever, num_never),
+               names_to = "Alcohol", values_to = "count") %>%
+  mutate(Alcohol_status = recode(Alcohol, num_ever = "TRUE", num_never = "FALSE"),
+         fraction = count / total)
+
+df_summary_alcohol <- bind_rows(df_alcohol_summary_by_cancertype, df_summary_alcohol_all %>% mutate(cancertype_CCAT = "Entire cohort")) %>%
+  mutate(cancertype_CCAT = factor(cancertype_CCAT, levels = c("Entire cohort", cancertype_fct_alcohol)))
+
+df_summary_alcohol$cancertype_CCAT <- factor(df_summary_alcohol$cancertype_CCAT, levels = c("Entire cohort", cancertype_fct_alcohol))
+df_summary_alcohol$Alcohol_status <- factor(df_summary_alcohol$Alcohol_status, levels = c("FALSE", "TRUE"))
+
+print(df_summary_alcohol)
+df_summary_alcohol %>% 
+  write_tsv(str_glue("{outdir_table}/alcohol_fraction_by_cancer_type.tsv"))
+```
+
+```{r drinker fig}
+frac_ever_alc_all <- df_summary_alcohol %>% 
+  filter(cancertype_CCAT == "Entire cohort",
+         Alcohol_status == "TRUE") %>%
+  pull(fraction)
+
+p_alcohol_fraction <- ggplot(df_summary_alcohol %>% filter(!is.na(cancertype_CCAT), cancertype_CCAT != "NA")) +
+  geom_bar(aes(x = cancertype_CCAT, 
+               y = fraction,
+               fill = Alcohol_status),
+           position = "stack",
+           stat = "identity") +
+  geom_text(aes(x = cancertype_CCAT,
+                y = 1.025,
+                label = total),
+            size = 3) +
+  geom_hline(yintercept = frac_ever_alc_all, linetype = "dashed", color = "black") +
+  scale_fill_manual(values = Alcohol_colors) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 1.05), breaks = seq(0, 1, by = 0.2)) +
+  labs(x = NULL, y = "Proportion of cases", fill = "Alcohol",
+       title = "Alcohol Fraction by Cancer Type",
+       caption = str_glue("Ever drinkers: {nrow(patient_data %>% filter(alcohol_group == 'TRUE'))}/ {nrow(patient_data)}")) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 15),
+        axis.text.y = element_text(size = 15),
+        axis.title.x = element_blank(),
+        axis.title.y = element_text(size = 20),
+        aspect.ratio = 1/6)
+
+pdf(str_glue("{outdir_pdf}/alcohol_fraction_by_cancer_type.pdf"), width = 12, height = 6)
+print(p_alcohol_fraction)
+dev.off()
+
+p_alcohol_fraction
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

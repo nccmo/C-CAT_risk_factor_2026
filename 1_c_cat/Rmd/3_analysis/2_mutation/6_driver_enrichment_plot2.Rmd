@@ -1,0 +1,371 @@
+---
+title: "Driver mutation enrichment plot 2"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+library(patchwork)
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/mutation"
+outdir_pdf <- "result/pdf/analysis/mutation"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in input data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>%
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz") %>%
+  mutate(nucleotide_change = str_glue("{Ref}>{Alt}"))
+```
+
+```{r plot function}
+mut_classes_denominator <- c(
+  "Missense_Mutation", "Nonsense_Mutation", "none", "Splice_Site",
+  "Nonstop_Mutation", "Silent", "Translation_Start_Site",
+  "Frame_Shift_Ins", "Frame_Shift_Del", "In_Frame_Ins", "In_Frame_Del"
+)
+
+CountMutationTypes <- function(df) {
+  cls <- df$vep_Variant_Classification
+  tibble(
+    Frame_Shift_Indel = sum(cls %in% c("Frame_Shift_Ins", "Frame_Shift_Del")),
+    In_Frame_Indel    = sum(cls %in% c("In_Frame_Ins", "In_Frame_Del")),
+    Nonsense_Mutation = sum(cls == "Nonsense_Mutation"),
+    Missense_Mutation = sum(cls == "Missense_Mutation"),
+    Splice_Site       = sum(cls == "Splice_Site"),
+    Nonstop_Mutation  = sum(cls == "Nonstop_Mutation"),
+    TSS_Mutation      = sum(cls == "Translation_Start_Site"),
+    Silent_or_none    = sum(cls %in% c("Silent", "none"))
+  )
+}
+
+PlotMutationTypeComparison <- function(mycancertype, mygenes, legend_pos) {
+
+  ever_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique()
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode) %>%
+    unique()
+
+  df_ever_tmp <- mutation_data %>%
+    filter(Marker %in% mygenes) %>%
+    filter(Tumor_Sample_Barcode %in% ever_samples) %>%
+    filter(vep_Variant_Classification %in% mut_classes_denominator)
+  df_never_tmp <- mutation_data %>%
+    filter(Marker %in% mygenes) %>%
+    filter(Tumor_Sample_Barcode %in% never_samples) %>%
+    filter(vep_Variant_Classification %in% mut_classes_denominator)
+
+  df_res_mut <- bind_rows(
+    CountMutationTypes(df_ever_tmp) %>% mutate(smoking_status = "Ever"),
+    CountMutationTypes(df_never_tmp) %>% mutate(smoking_status = "Never")
+  ) %>%
+    dplyr::select(smoking_status, everything()) %>%
+    mutate(mut_total = Frame_Shift_Indel + In_Frame_Indel + Nonsense_Mutation +
+             Missense_Mutation + Splice_Site + Nonstop_Mutation + TSS_Mutation +
+             Silent_or_none)
+
+  stopifnot(
+    "入力に Silent / none が含まれている。分母の定義を見直すこと (mut_classes_denominator)" =
+      all(df_res_mut$Silent_or_none == 0)
+  )
+  stopifnot(
+    "ever または never の変異数が 0 のため構成比を計算できない" =
+      all(df_res_mut$mut_total > 0)
+  )
+
+  ever_mut_total <- df_res_mut$mut_total[df_res_mut$smoking_status == "Ever"]
+  never_mut_total <- df_res_mut$mut_total[df_res_mut$smoking_status == "Never"]
+  GetMutationTypeCount <- function(type, group_label) {
+    df_res_mut[[type]][df_res_mut$smoking_status == group_label]
+  }
+
+  FisherByType <- function(type) {
+    fisher.test(matrix(c(
+      GetMutationTypeCount(type, "Ever"), GetMutationTypeCount(type, "Never"),
+      ever_mut_total - GetMutationTypeCount(type, "Ever"),
+      never_mut_total - GetMutationTypeCount(type, "Never")
+    ), nrow = 2))
+  }
+  nonsense_res <- FisherByType("Nonsense_Mutation")
+  fisher_nonsense_p <- nonsense_res$p.value
+  fisher_nonsense_or <- nonsense_res$estimate
+
+  missense_res <- FisherByType("Missense_Mutation")
+  fisher_missense_p <- missense_res$p.value
+  fisher_missense_or <- missense_res$estimate
+
+  fsindel_res <- FisherByType("Frame_Shift_Indel")
+  fisher_fsindel_p <- fsindel_res$p.value
+  fisher_fsindel_or <- fsindel_res$estimate
+
+  p_mut <- df_res_mut %>%
+    dplyr::select(-mut_total, -Silent_or_none) %>%
+    pivot_longer(
+      cols = c(Nonsense_Mutation, Missense_Mutation, Splice_Site,
+               Nonstop_Mutation, TSS_Mutation, Frame_Shift_Indel, In_Frame_Indel),
+      names_to = "vep_Variant_Classification",
+      values_to = "count"
+    ) %>%
+    mutate(smoking_status = fct_relevel(smoking_status, "Never", "Ever")) %>%
+    mutate(vep_Variant_Classification = fct_relevel(
+      vep_Variant_Classification,
+      "In_Frame_Indel", "Frame_Shift_Indel", "Nonstop_Mutation", "Splice_Site",
+      "TSS_Mutation", "Nonsense_Mutation", "Missense_Mutation"
+    )) %>%
+    group_by(smoking_status) %>%
+    mutate(frac = count / sum(count)) %>%
+    ungroup() %>%
+    ggplot(aes(smoking_status, count, fill = vep_Variant_Classification)) +
+    geom_bar(stat = "identity", position = "fill") +
+    geom_text(aes(label = if_else(count == 0, "", sprintf("%.2f", frac))),
+              position = position_fill(vjust = 0.5), size = 5) +
+    scale_y_continuous(expand = c(0, 0)) +
+    scale_fill_manual(values = c(
+      "Nonsense_Mutation" = "#FFB90F",
+      "Missense_Mutation" = "#4F94CD",
+      "Splice_Site" = "#EE82EE",
+      "Nonstop_Mutation" = "darkseagreen1",
+      "TSS_Mutation" = "yellow3",
+      "Frame_Shift_Indel" = "#FF3030",
+      "In_Frame_Indel" = "#FFFF00"
+    )) +
+    labs(x = "Smoking Status", y = "Fraction of Mutations", fill = "Mutation Type") +
+    labs(title = str_glue("Mutation Types"),
+         subtitle = str_glue("Unadjusted Fisher OR for FS indel = {sprintf('%.2f', fisher_fsindel_or)} (Fisher P = {sprintf('%.1e', fisher_fsindel_p)})
+Unadjusted Fisher OR for Missense = {sprintf('%.2f', fisher_missense_or)} (Fisher P = {sprintf('%.1e', fisher_missense_p)})
+Unadjusted Fisher OR for Nonsense = {sprintf('%.2f', fisher_nonsense_or)} (Fisher P = {sprintf('%.1e', fisher_nonsense_p)})"),
+         caption = str_glue("All mutations (SNV + indel)  Ever = {ever_mut_total}, Never = {never_mut_total}")) +
+    theme(aspect.ratio = 8/5,
+          legend.position = legend_pos)
+
+  return(p_mut)
+}
+
+PlotSubstitution <- function(mycancertype, mygenes, mymuttype, legend_pos) {
+  ever_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 1) %>%
+    pull(Tumor_Sample_Barcode)
+  never_samples <- patient_data %>%
+    filter(cancertype_CCAT %in% mycancertype) %>%
+    filter(Smoking == 0) %>%
+    pull(Tumor_Sample_Barcode)
+  
+  df_ever_tmp <- mutation_data %>%
+    filter(Ref %in% c("A", "C", "G", "T") & Alt %in% c("A", "C", "G", "T")) %>%
+    filter(Marker %in% mygenes) %>%
+    filter(Tumor_Sample_Barcode %in% ever_samples)
+  df_never_tmp <- mutation_data %>%
+    filter(Ref %in% c("A", "C", "G", "T") & Alt %in% c("A", "C", "G", "T")) %>%
+    filter(Marker %in% mygenes) %>%
+    filter(Tumor_Sample_Barcode %in% never_samples)
+
+  if (mymuttype == "All") {
+    df_ever_selected_mutations <- df_ever_tmp
+    df_never_selected_mutations <- df_never_tmp
+  } else {
+    df_ever_selected_mutations <- df_ever_tmp %>%
+      filter(vep_Variant_Classification == mymuttype)
+    df_never_selected_mutations <- df_never_tmp %>%
+      filter(vep_Variant_Classification == mymuttype)
+  }
+
+  df_ever_annotated_substitutions <- df_ever_selected_mutations %>% 
+    mutate(
+      nuc_change_pattern = case_when(
+        nucleotide_change %in% c("C>A", "G>T") ~ "C>A",
+        nucleotide_change %in% c("C>G", "G>C") ~ "C>G",
+        nucleotide_change %in% c("C>T", "G>A") ~ "C>T",
+        nucleotide_change %in% c("A>C", "T>G") ~ "T>G",
+        nucleotide_change %in% c("A>G", "T>C") ~ "T>C",
+        nucleotide_change %in% c("A>T", "T>A") ~ "T>A",
+        TRUE ~ "Other"
+      )
+    ) %>% 
+    mutate(total_mymut = nrow(df_ever_selected_mutations))
+
+  df_never_annotated_substitutions <- df_never_selected_mutations %>%
+    mutate(
+      nuc_change_pattern = case_when(
+        nucleotide_change %in% c("C>A", "G>T") ~ "C>A",
+        nucleotide_change %in% c("C>G", "G>C") ~ "C>G",
+        nucleotide_change %in% c("C>T", "G>A") ~ "C>T",
+        nucleotide_change %in% c("A>C", "T>G") ~ "T>G",
+        nucleotide_change %in% c("A>G", "T>C") ~ "T>C",
+        nucleotide_change %in% c("A>T", "T>A") ~ "T>A",
+        TRUE ~ "Other"
+      )
+    ) %>% 
+    mutate(total_mymut = nrow(df_never_selected_mutations))
+  df_substitution_counts <- bind_rows(
+    df_ever_annotated_substitutions %>% mutate(smoking = "Ever"),
+    df_never_annotated_substitutions %>% mutate(smoking = "Never")
+  ) %>% 
+    group_by(smoking, nuc_change_pattern) %>%
+    summarize(num_samples = n(),
+              total_mymut = unique(total_mymut)) %>%
+    ungroup() %>%
+    mutate(
+      smoking = factor(smoking, levels = c("Never", "Ever")),
+      nuc_change_pattern = factor(nuc_change_pattern, levels = c(
+        "C>A", "C>G", "C>T", "T>A", "T>C", "T>G", "Other"
+      ))
+    )
+  df_substitution_counts <- df_substitution_counts %>%
+    complete(
+      smoking = c("Never", "Ever"),
+      nuc_change_pattern = factor(c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G", "Other"),
+                                  levels = c("C>A", "C>G", "C>T", "T>A", "T>C", "T>G", "Other")),
+      fill = list(num_samples = 0)
+    ) %>%
+    group_by(smoking) %>%
+    fill(total_mymut, .direction = "downup") %>%
+    ungroup() %>% 
+    mutate(smoking = factor(smoking, levels = c("Never", "Ever")))
+    
+  df_ever_mymut_CtoA <- df_ever_selected_mutations %>%
+    filter(nucleotide_change %in% c("C>A", "G>T"))
+  df_ever_mymut_other <- df_ever_selected_mutations %>%
+    filter(!nucleotide_change %in% c("C>A", "G>T"))
+  df_never_mymut_CtoA <- df_never_selected_mutations %>%
+    filter(nucleotide_change %in% c("C>A", "G>T"))
+  df_never_mymut_other <- df_never_selected_mutations %>%
+    filter(!nucleotide_change %in% c("C>A", "G>T"))
+  mymut_ever <- nrow(df_ever_selected_mutations)
+  mymut_ca_ever <- nrow(df_ever_mymut_CtoA)
+  mymut_other_ever <- nrow(df_ever_mymut_other)
+  mymut_never <- nrow(df_never_selected_mutations)
+  mymut_ca_never <- nrow(df_never_mymut_CtoA)
+  mymut_other_never <- nrow(df_never_mymut_other)
+  
+  df_substitution_plot_data <- df_substitution_counts %>%
+    mutate(
+      frac = num_samples / total_mymut
+    ) %>%
+    mutate(nucleotide_change2 = factor(
+      nuc_change_pattern,
+      levels = c("T>G", "T>C", "T>A", "C>T", "C>G", "C>A", "Other")
+    )) %>%
+    arrange(desc(nucleotide_change2)) %>%
+    group_by(smoking) %>%
+    mutate(
+      ymin = cumsum(lag(frac, default = 0)),
+      ymax = cumsum(frac),
+      ycenter = (ymin + ymax) / 2
+    ) %>%
+    ungroup() 
+  df_total_labels <- df_substitution_plot_data %>%
+    distinct(smoking, total_mymut)
+  ca_res <- fisher.test(
+    matrix(c(
+      mymut_ca_ever, mymut_other_ever,
+      mymut_ca_never, mymut_other_never
+    ), nrow = 2)
+  )
+  or_mymut_ca <- unname(ca_res$estimate)
+  pval_mymut_ca <- ca_res$p.value
+  
+  df_substitution_plot_data %>%
+    ggplot(aes(x = smoking, y = frac)) +
+    geom_bar(aes(fill = nucleotide_change2), stat = "identity", position = "stack") +
+    scale_fill_manual(values = c(
+      "C>A" = "#03BDEF",
+      "C>G" = "#010101",
+      "C>T" = "#E42926",
+      "T>A" = "#CBCACB",
+      "T>C" = "#A2CF63",
+      "T>G" = "#ECC7C5"
+    )) +
+    geom_text(
+      data = df_substitution_plot_data %>% filter(nucleotide_change2 == "C>A"),
+      aes(y = ycenter, label = paste0(sprintf("%.2f", frac))),
+      color = "black",
+      size = 5
+    ) +
+    scale_y_continuous(expand = c(0, 0)) +
+    labs(
+      x = "Smoking status",
+      y = "Fraction of substitutions",
+      fill = "Nucleotide change",
+      title = str_glue("{mymuttype}"),
+      subtitle = str_glue(
+        "Unadjusted Fisher OR for C>A: {sprintf('%.2f', or_mymut_ca)} (Fisher P = {sprintf('%.1e', pval_mymut_ca)})"
+      ),
+      caption = str_glue("E:{nrow(df_ever_selected_mutations)} N:{nrow(df_never_selected_mutations)}")
+    )  +
+    theme(aspect.ratio = 8/5, legend.position = legend_pos)
+}
+```
+
+```{r}
+source("R/driver_gene_sets.R", local = TRUE)
+
+tsgs_nsclc <- SmokingAssociatedTSGs(c("LUAD", "LUSC"))
+tsgs_cup <- SmokingAssociatedTSGs("CUP")
+
+print(tsgs_nsclc)
+print(tsgs_cup)
+
+SavePanelPdf <- function(p, filename, title, width = 6, height = 6) {
+  p_knit <- wrap_plots(p) + plot_annotation(title = title)
+  pdf(str_glue("{outdir_pdf}/{filename}"), width = width, height = height)
+  print(p_knit)
+  dev.off()
+  p_knit
+}
+
+title_CUP <- str_glue("CUP TSGs ({str_c(tsgs_cup, collapse = ', ')})")
+p_CUP_type <- SavePanelPdf(PlotMutationTypeComparison("CUP", tsgs_cup, "none"),
+                           "CUP_TSGs_mutation_type.pdf", title_CUP)
+p_CUP_sub  <- SavePanelPdf(PlotSubstitution("CUP", tsgs_cup, "All", "none"),
+                           "CUP_TSGs_substitution.pdf", title_CUP)
+
+title_NSCLC <- str_glue("NSCLC TSGs ({str_c(tsgs_nsclc, collapse = ', ')})")
+p_NSCLC_type <- SavePanelPdf(PlotMutationTypeComparison(c("LUAD", "LUSC"), tsgs_nsclc, "none"),
+                             "NSCLC_TSGs_mutation_type.pdf", title_NSCLC)
+p_NSCLC_sub  <- SavePanelPdf(PlotSubstitution(c("LUAD", "LUSC"), tsgs_nsclc, "All", "none"),
+                             "NSCLC_TSGs_substitution.pdf", title_NSCLC)
+
+p_GAC_type <- SavePanelPdf(PlotMutationTypeComparison("GAC", "TP53", "none"),
+                           "GAC_TP53_mutation_type.pdf", "GAC (TP53)")
+p_GAC_sub  <- SavePanelPdf(PlotSubstitution("GAC", "TP53", "All", "none"),
+                           "GAC_TP53_substitution.pdf", "GAC (TP53)")
+
+p_PAAD_type <- SavePanelPdf(PlotMutationTypeComparison("PAAD", "RNF43", "none"),
+                            "PAAD_RNF43_mutation_type.pdf", "PAAD (RNF43)")
+p_PAAD_sub  <- SavePanelPdf(PlotSubstitution("PAAD", "RNF43", "All", "none"),
+                            "PAAD_RNF43_substitution.pdf", "PAAD (RNF43)")
+
+print(p_CUP_type)
+print(p_NSCLC_type)
+print(p_GAC_type)
+print(p_PAAD_type)
+print(p_CUP_sub)
+print(p_NSCLC_sub)
+print(p_GAC_sub)
+print(p_PAAD_sub)
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

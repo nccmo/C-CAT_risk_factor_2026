@@ -1,0 +1,224 @@
+---
+title: "CUP: co-occurrence of driver alterations with RB1 deletion"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+has_logistf <- requireNamespace("logistf", quietly = TRUE)
+if (!has_logistf) warning("logistf が無いため調整モデルはスキップします（install.packages('logistf')）")
+```
+
+```{r make directory}
+outdir_table <- "result/table/analysis/cancertype_specific"
+outdir_pdf   <- "result/pdf/analysis/cancertype_specific"
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+dir.create(outdir_pdf,   recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>%
+  filter(major_gt300 != "NA") %>%
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+mutation_data <- read_tsv("result/table/data_preparation/merged/mutation_filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz")
+
+CNA_data <- read_csv("result/table/data_preparation/merged/merged_CNV_data.csv", na = c("", "NA", ".")) %>%
+  mutate(CNA_type = case_when(
+    Alt == "Amplification" ~ str_glue("{Gene} amp"),
+    Alt == "Deletion"      ~ str_glue("{Gene} del")
+  ))
+
+fusion_data <- read_tsv("result/table/data_preparation/merged/merged_fusion_data_in_majorcancertypes.tsv")
+```
+
+```{r prep}
+df_CUP <- patient_data %>% filter(cancertype_CCAT == "CUP")
+cup_ids <- df_CUP$Tumor_Sample_Barcode
+nrow(df_CUP)
+
+df_alt_long <- bind_rows(
+  CNA_data %>%
+    filter(Tumor_Sample_Barcode %in% cup_ids, !is.na(CNA_type)) %>%
+    transmute(Tumor_Sample_Barcode, alt_id = as.character(CNA_type)),
+  mutation_data %>%
+    filter(Tumor_Sample_Barcode %in% cup_ids) %>%
+    transmute(Tumor_Sample_Barcode, alt_id = str_glue("{vep_Hugo_Symbol} mut") %>% as.character())
+) %>%
+  distinct(Tumor_Sample_Barcode, alt_id)
+
+df_burden <- df_alt_long %>%
+  mutate(kind = if_else(str_detect(alt_id, " (amp|del)$"), "CNA", "mut")) %>%
+  count(Tumor_Sample_Barcode, kind) %>%
+  pivot_wider(names_from = kind, values_from = n, values_fill = 0) %>%
+  dplyr::rename(total_CNA_count = CNA, total_mut_count = mut)
+
+rb1_del_ids <- df_alt_long %>% filter(alt_id == "RB1 del") %>% pull(Tumor_Sample_Barcode)
+rb1_mut_ids <- df_alt_long %>% filter(alt_id == "RB1 mut") %>% pull(Tumor_Sample_Barcode)
+
+df_base <- df_CUP %>%
+  dplyr::select(Tumor_Sample_Barcode, Age, sex_group, smoking_group, alcohol_group, MSI_F1, TMB_num) %>%
+  left_join(df_burden, by = "Tumor_Sample_Barcode") %>%
+  mutate(across(c(total_CNA_count, total_mut_count), ~replace_na(.x, 0L))) %>%
+  mutate(
+    RB1_del   = as.integer(Tumor_Sample_Barcode %in% rb1_del_ids),
+    RB1_mut   = as.integer(Tumor_Sample_Barcode %in% rb1_mut_ids),
+    RB1_alt   = as.integer(RB1_del == 1 | RB1_mut == 1),
+    any_fusion = as.integer(Tumor_Sample_Barcode %in% fusion_data$Tumor_Sample_Barcode),
+    logCNA    = log2(total_CNA_count + 1),
+    logMUT    = log2(total_mut_count + 1),
+    male      = as.numeric(sex_group),
+    ever      = as.numeric(smoking_group == "Ever"),
+    age_s     = as.numeric(scale(Age))
+  )
+with(df_base, table(RB1_del, RB1_mut))
+```
+
+```{r partner sets}
+driver_mut <- read_tsv("result/table/driver_list/driver_mutation_genes_per_cancertype_final.tsv") %>%
+  filter(cancertype_CCAT == "CUP") %>% transmute(alt_id = str_glue("{Gene} mut") %>% as.character())
+driver_cna <- read_tsv("result/table/driver_list/driver_CNA_genes.tsv") %>%
+  filter(cancertype == "CUP") %>% transmute(alt_id = as.character(CNA_type))
+driver_ids <- setdiff(c(driver_mut$alt_id, driver_cna$alt_id), "RB1 del")
+
+min_n <- ceiling(0.01 * nrow(df_CUP))
+explor_ids <- df_alt_long %>% count(alt_id) %>% filter(n >= min_n) %>%
+  filter(alt_id != "RB1 del") %>% pull(alt_id) %>% sort()
+length(driver_ids); length(explor_ids); min_n
+
+df_flags <- df_alt_long %>%
+  filter(alt_id %in% union(driver_ids, explor_ids)) %>%
+  mutate(value = 1L) %>%
+  pivot_wider(names_from = alt_id, values_from = value, values_fill = 0L)
+df_mat <- df_base %>% left_join(df_flags, by = "Tumor_Sample_Barcode") %>%
+  mutate(across(all_of(union(driver_ids, explor_ids)), ~replace_na(.x, 0L)))
+```
+
+```{r fisher}
+RunFisherForPartners <- function(data, exposure, partners, set_label) {
+  map_dfr(partners, function(aid) {
+    e <- data[[exposure]]; p <- data[[aid]]
+    a <- sum(e == 1 & p == 1); c <- sum(e == 1 & p == 0)
+    b <- sum(e == 0 & p == 1); d <- sum(e == 0 & p == 0)
+    ft <- fisher.test(matrix(c(a, c, b, d), nrow = 2))
+    tibble(exposure = exposure, partner = aid, set_label = set_label,
+           n_exp_alt = a, n_exp_wt = c, n_ref_alt = b, n_ref_wt = d,
+           frac_exp = a / (a + c), frac_ref = b / (b + d),
+           OR_fisher = unname(ft$estimate),
+           CI_low_fisher = ft$conf.int[1], CI_high_fisher = ft$conf.int[2],
+           pval_fisher = ft$p.value)
+  }) %>% mutate(qval_fisher_BH = p.adjust(pval_fisher, method = "BH")) %>%
+    arrange(pval_fisher)
+}
+
+res_driver <- RunFisherForPartners(df_mat, "RB1_del", driver_ids, "driver")
+res_explor <- RunFisherForPartners(df_mat, "RB1_del", explor_ids, "exploratory")
+
+res_fusion <- RunFisherForPartners(df_mat, "RB1_del", "any_fusion", "fusion") %>%
+  mutate(partner = "any fusion", qval_fisher_BH = NA_real_)
+
+res_fisher <- bind_rows(res_driver, res_explor, res_fusion)
+write_tsv(res_fisher, str_glue("{outdir_table}/CUP_RB1del_cooccurrence_fisher.tsv"))
+res_driver %>% print(n = Inf)
+
+RunFisherForPartners(df_mat, "RB1_alt", c(driver_ids, "RB1 del"), "driver (RB1 del or mut)") %>%
+  write_tsv(str_glue("{outdir_table}/CUP_RB1alt_cooccurrence_fisher.tsv"))
+RunFisherForPartners(df_mat, "RB1_mut", c(driver_ids, "RB1 del"), "driver (RB1 mut)") %>%
+  write_tsv(str_glue("{outdir_table}/CUP_RB1mut_cooccurrence_fisher.tsv"))
+```
+
+```{r adjusted, eval=has_logistf}
+FitAdjustedFirth <- function(data, partners, set_label) {
+  map_dfr(partners, function(aid) {
+    burden <- if (str_detect(aid, " (amp|del)$")) "logCNA" else "logMUT"
+    dat <- data %>% mutate(y = .data[[aid]])
+    fml <- as.formula(str_glue("y ~ RB1_del + {burden} + age_s + male + ever"))
+    fit <- logistf::logistf(fml, data = dat)
+    i <- which(names(coef(fit)) == "RB1_del")
+    tibble(partner = aid, set_label = set_label, burden_var = burden,
+           n_alt_RB1del = sum(dat$y[dat$RB1_del == 1]),
+           OR_adj = exp(coef(fit)[i]),
+           CI_low = exp(fit$ci.lower[i]), CI_high = exp(fit$ci.upper[i]),
+           pval_adj = fit$prob[i],
+           OR_per_doubling_burden = exp(coef(fit)[which(names(coef(fit)) == burden)]))
+  }) %>% mutate(qval_adj_BH = p.adjust(pval_adj, method = "BH")) %>% arrange(pval_adj)
+}
+
+res_adj <- bind_rows(
+  FitAdjustedFirth(df_mat, driver_ids, "driver"),
+  FitAdjustedFirth(df_mat, explor_ids, "exploratory")
+) %>%
+  left_join(res_fisher %>% dplyr::select(partner, set_label, n_exp_alt, n_exp_wt,
+                                         frac_exp, frac_ref, OR_fisher,
+                                         CI_low_fisher, CI_high_fisher,
+                                         pval_fisher, qval_fisher_BH),
+            by = c("partner", "set_label"))
+write_tsv(res_adj, str_glue("{outdir_table}/CUP_RB1del_cooccurrence_adjusted.tsv"))
+res_adj %>% filter(set_label == "driver") %>% print(n = Inf)
+```
+
+```{r forest plot}
+xmin <- 0.03; xmax <- 60
+df_plot <- res_driver %>%
+  mutate(
+    or_plot = if_else(OR_fisher == 0 | is.na(OR_fisher), xmin * 1.6, OR_fisher),
+    lo = pmax(CI_low_fisher, xmin * 1.3),
+    hi = pmin(if_else(is.infinite(CI_high_fisher), xmax * 0.95, CI_high_fisher), xmax * 0.95),
+    direction = case_when(n_exp_alt == 0 ~ "none",
+                          OR_fisher >= 1 ~ "co-occurring",
+                          TRUE ~ "mutually exclusive"),
+    is_sig = qval_fisher_BH < 0.10,
+    label = fct_reorder(partner, or_plot)
+  )
+
+p_knit <- ggplot(df_plot, aes(x = or_plot, y = label, color = direction)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, linewidth = 0.8) +
+  geom_point(data = ~dplyr::filter(.x, is_sig), shape = 16, size = 3) +
+  geom_point(data = ~dplyr::filter(.x, !is_sig), shape = 21, size = 3,
+             stroke = 1, fill = "white") +
+  scale_x_log10(limits = c(xmin, xmax), breaks = c(0.1, 0.5, 1, 5, 20)) +
+  scale_color_manual(values = c("co-occurring" = "#B2182B",
+                                "mutually exclusive" = "#2166AC",
+                                "none" = "#9A9A9A")) +
+  labs(x = "Odds ratio for co-occurrence with RB1 deletion (95% CI)", y = NULL,
+       color = NULL,
+       title = "Co-occurrence of driver alterations with RB1 deletion in CUP",
+       subtitle = str_glue("C-CAT, n = {nrow(df_CUP)}; RB1 del n = {sum(df_mat$RB1_del)}; filled = q < 0.10 (BH over {length(driver_ids)} tests)")) +
+  theme(legend.position = "bottom",
+        axis.text.y = element_text(size = 9),
+        plot.title = element_text(size = 13),
+        plot.subtitle = element_text(size = 10))
+
+pdf(str_glue("{outdir_pdf}/CUP_RB1del_cooccurrence_forest.pdf"), width = 8, height = 0.3 * nrow(df_plot) + 2.5)
+print(p_knit)
+dev.off()
+p_knit
+```
+
+```{r clinical profile}
+df_mat %>%
+  group_by(RB1_del) %>%
+  summarise(n = n(),
+            age_median = median(Age),
+            CNA_median = median(total_CNA_count),
+            mut_median = median(total_mut_count),
+            TMB_median = median(TMB_num, na.rm = TRUE),
+            male_pct = mean(male) * 100,
+            ever_pct = mean(ever) * 100,
+            .groups = "drop")
+fisher.test(table(df_mat$RB1_del, df_mat$smoking_group))
+fisher.test(table(df_mat$RB1_del, df_mat$sex_group))
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

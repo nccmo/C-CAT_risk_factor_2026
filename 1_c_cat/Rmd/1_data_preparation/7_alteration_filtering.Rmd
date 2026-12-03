@@ -1,0 +1,356 @@
+---
+title: "Alteration filtering"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(GenomicRanges)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r make directory}
+outdir <- "result/table/data_preparation/merged/mutation_filtering"
+dir.create(outdir, showWarnings = FALSE)
+```
+
+```{r drop log helper}
+drop_log <- list()
+
+drop_keep_cols <- c(
+  "Tumor_Sample_Barcode", "MUTKEY", "Chrom", "Pos", "Ref", "Alt",
+  "Gene", "Marker", "Mutation_context", "Mutation_type", "Mutation_AF",
+  "Panel_name", "Somatic_or_Germline", "Mutation_credibility",
+  "vep_Hugo_Symbol", "vep_Transcript_ID", "vep_Variant_Classification",
+  "vep_HGVSc", "vep_HGVSp_Short", "vep_gemj_AF",
+  "av_Func.refGene", "av_ExonicFunc.refGene", "av_AAChange.refGene",
+  "av_esp6500siv2_all", "av_ALL.sites.2014_10", "av_gnomad41_exome_AF_grpmax",
+  "av_ToMMo61kjpn", "av_cosmic70", "av_cosmic102",
+  "cosmic70count", "cosmic102count", "is_msk_hotspot",
+  "known_cosmic", "known_msk_hotspot",
+  "filt_esp", "filt_1000g", "filt_gnomad", "filt_tommo", "filt_gemj",
+  "pass", "VAF"
+)
+
+record_drops <- function(df_before, df_after, reason,
+                         key = c("Tumor_Sample_Barcode", "MUTKEY")) {
+  dropped <- df_before %>%
+    anti_join(dplyr::select(df_after, all_of(key)), by = key)
+  message("drop [", reason, "]: ", nrow(dropped), " 行",
+          "  (", nrow(df_before), " -> ", nrow(df_after), ")")
+  if (nrow(dropped) > 0) {
+    drop_log[[length(drop_log) + 1]] <<- dropped %>%
+      dplyr::select(any_of(drop_keep_cols)) %>%
+      mutate(drop_reason = reason, .before = 1)
+  }
+  invisible(dropped)
+}
+```
+
+```{r read in mutation data, warning=FALSE, message=FALSE}
+df_mut <- read_csv("result/table/data_preparation/merged/merged_SNV_data.csv")
+
+df_vep <- read_tsv("result/table/data_preparation/shirokane/merged_SNV_annovarinput.maf.txt", skip = 1)
+df_annovar <- read_tsv("result/table/data_preparation/shirokane/merged_SNV_annovarinput.out.txt.hg38_multianno.txt", guess_max = Inf, na = c(".", "", "NA"))
+```
+
+```{r merge mutation, warning=FALSE, message=FALSE}
+head(df_annovar$Otherinfo11)
+
+df_annovar2 <- df_annovar %>% 
+  mutate(MUTKEY = str_remove(Otherinfo11, "ANNOVARINFO=")) %>%
+  dplyr::select(-starts_with("Otherinfo")) %>% 
+  set_names(str_c("av_", names(.)))
+head(df_annovar2$av_MUTKEY)
+
+if (!"ANNOVARINFO" %in% names(df_vep)) {
+  stop("MAF に ANNOVARINFO 列がありません。vcf2maf に --retain-info ANNOVARINFO を渡す ",
+       "2026-10-10 以降の shirokane_mut_annot で C-CAT を再アノテーションしてください。")
+}
+
+df_vep2 <- df_vep %>% 
+  mutate(MUTKEY = str_remove(ANNOVARINFO, "^ANNOVARINFO=")) %>%
+  dplyr::select(-c(AF:gnomADe_SAS_AF)) %>% 
+  set_names(str_c("vep_", names(.)))
+head(df_vep2$vep_MUTKEY)
+stopifnot(!anyNA(df_vep2$vep_MUTKEY), !anyDuplicated(df_vep2$vep_MUTKEY))
+problems(df_vep2)
+problems(df_annovar2)
+
+df_mut_key <- df_mut %>% 
+  mutate(MUTKEY = str_c(Chrom, Pos, Ref, Alt, sep = "_"))
+
+df_mut_annot <- df_mut_key %>% 
+  inner_join(df_annovar2, by = c("MUTKEY" = "av_MUTKEY")) %>% 
+  inner_join(df_vep2, by = c("MUTKEY" = "vep_MUTKEY"))
+message("join: ", nrow(df_mut_annot), " / ", nrow(df_mut),
+        "  (脱落 ", nrow(df_mut) - nrow(df_mut_annot), ")")
+record_drops(df_mut_key, df_mut_annot, "join_annovar_vep")
+n_mut_input <- nrow(df_mut_key)
+rm(df_mut_key); invisible(gc())
+
+normlog_path <- "result/table/data_preparation/shirokane/merged_SNV_annovarinput.norm.log"
+if (!file.exists(normlog_path)) {
+  stop("norm.log が見つかりません: ", normlog_path,
+       "\n  shirokane の result/<project>/dataprep/ から持ち帰ってください。")
+}
+refmismatch_keys <- read_lines(normlog_path) %>%
+  str_subset("^(REF_MISMATCH|NON_ACGTN_REF)\t") %>%
+  str_split("\t") %>%
+  map_chr(~ str_c(.x[2], .x[3], .x[4], sep = "_")) %>%
+  unique()
+
+n_before_refqc <- nrow(df_mut_annot)
+df_mut_annot_before_refqc <- df_mut_annot
+df_mut_annot <- df_mut_annot %>%
+  mutate(REFKEY = str_c(Chrom, Pos, Ref, sep = "_")) %>%
+  filter(!REFKEY %in% refmismatch_keys) %>%
+  dplyr::select(-REFKEY)
+message("REF_MISMATCH 除外: ", n_before_refqc - nrow(df_mut_annot), " 行",
+        "  (norm.log のキー ", length(refmismatch_keys), " 件) -> 残り ", nrow(df_mut_annot), " 行")
+record_drops(df_mut_annot_before_refqc, df_mut_annot, "REF_MISMATCH")
+rm(df_mut_annot_before_refqc); invisible(gc())
+
+n_before_mask <- nrow(df_mut_annot)
+df_mut_annot_before_mask <- df_mut_annot
+df_mut_annot <- df_mut_annot %>%
+  filter(!str_detect(Ref, "[Nn]"), !str_detect(Alt, "[Nn]"))
+message("N マスク除外: ", n_before_mask - nrow(df_mut_annot), " 行 -> 残り ", nrow(df_mut_annot), " 行")
+record_drops(df_mut_annot_before_mask, df_mut_annot, "N_masked_allele")
+rm(df_mut_annot_before_mask); invisible(gc())
+
+is.na(df_mut_annot$av_Chr) %>% sum()
+is.na(df_mut_annot$vep_Chromosome) %>% sum()
+
+df_mut_annot %>% 
+  filter(!is.na(av_cosmic102))
+```
+
+```{r annotation of COSMIC and MSK hotspots}
+make_cosmic <- function(df, coln){
+  coslist <-  df %>% 
+    pull(coln) %>% 
+    na_if(".") %>% 
+    str_remove("^.*=") %>%
+    str_remove("\\(([^)]*)\\)[^(]*$")
+
+  m <- str_split(coslist, "\\(.*?\\),",  simplify = TRUE)
+  m_int <- matrix(as.integer(m), nrow = nrow(m), ncol = ncol(m))
+  
+  as.integer(rowSums(m_int, na.rm = TRUE))
+}
+
+gr_msk <- rtracklayer::import.bed("data/genie/known_somatic_sites_lift38.wochr.bed")
+gr_msk
+
+gr_mut_annot <- GRanges(df_mut_annot$av_Chr,
+                        ranges = IRanges(start = df_mut_annot$av_Start,
+                                         end = df_mut_annot$av_End)
+)
+names(gr_mut_annot) <- df_mut_annot$MUTKEY
+
+ol <- findOverlaps(gr_mut_annot, gr_msk) 
+
+gr_mut_annot$is_msk_hotspot <- FALSE 
+gr_mut_annot[queryHits(ol)]$is_msk_hotspot <- TRUE 
+
+df_mut_annot2 <- df_mut_annot %>% 
+  mutate(cosmic70count = make_cosmic(df_mut_annot, "av_cosmic70"),
+         cosmic102count = make_cosmic(df_mut_annot, "av_cosmic102"),
+         is_msk_hotspot = gr_mut_annot$is_msk_hotspot) %>% 
+  mutate(Merge_Func = if_else(str_detect(av_Func.refGene, "splicing"), av_Func.refGene, av_ExonicFunc.refGene))
+```
+
+```{r SNP filtering prep}
+snp_freq_thres <- 0.0001
+cosmic70thres <- 30
+ 
+df_mut_annot2$av_Func.refGene %>% table(., useNA = "always")
+df_mut_annot2$Merge_Func %>% table(., useNA = "always")
+
+df_mut_annot2 %>%
+  filter(av_Func.refGene %in% c("exonic", "exonic;splicing", "ncRNA_exonic;splicing", "splicing")) %>%
+  xtabs(~ av_Func.refGene + Merge_Func, data = ., addNA = TRUE)
+
+df_mut_annot2$vep_Variant_Classification %>% table
+df_mut_annot2$vep_Variant_Classification %>% unique() %>% sort
+df_mut_annot2$is_msk_hotspot %>% table(., useNA = "ifany")
+
+df_mut_annot3 <- df_mut_annot2 %>%
+  filter(vep_Variant_Classification %in% c("Frame_Shift_Del",
+                                           "Frame_Shift_Ins",
+                                           "In_Frame_Del",
+                                           "In_Frame_Ins",
+                                           "Missense_Mutation",
+                                           "Nonsense_Mutation",
+                                           "Nonstop_Mutation",
+                                           "Splice_Site",
+                                           "Translation_Start_Site",
+                                           "Silent")
+  ) %>%
+  mutate(known_cosmic = cosmic70count >= cosmic70thres,
+         known_msk_hotspot = is_msk_hotspot
+  ) %>% 
+  mutate(
+    filt_esp    =  !is.na(av_esp6500siv2_all) & av_esp6500siv2_all >= snp_freq_thres,
+    filt_1000g  =  !is.na(av_ALL.sites.2014_10) & av_ALL.sites.2014_10 >= snp_freq_thres,
+    filt_gnomad =  !is.na(av_gnomad41_exome_AF_grpmax) & av_gnomad41_exome_AF_grpmax >= snp_freq_thres,
+    filt_tommo  =  !is.na(av_ToMMo61kjpn) & av_ToMMo61kjpn >= snp_freq_thres,
+    filt_gemj   =  !is.na(vep_gemj_AF) & vep_gemj_AF >= snp_freq_thres
+  ) %>% 
+  mutate(
+    pass = known_cosmic | known_msk_hotspot | !(filt_esp | filt_1000g | filt_gnomad | filt_tommo | filt_gemj)
+  )
+
+record_drops(df_mut_annot2, df_mut_annot3, "variant_classification_excluded")
+```
+
+```{r filtering}
+df_mut_annot3_vaf <- df_mut_annot3 %>%
+  mutate(VAF = as.numeric(str_extract(Mutation_AF, "^\\d*\\.?\\d+")))
+df_mut_annot_VAFfilt <- df_mut_annot3_vaf %>% 
+  filter(VAF >= 0.05)
+record_drops(df_mut_annot3_vaf, df_mut_annot_VAFfilt, "VAF_lt_0.05")
+rm(df_mut_annot3_vaf); invisible(gc())
+
+df_mut_annot_SNPfilt <- df_mut_annot_VAFfilt %>%
+  filter(pass)
+record_drops(df_mut_annot_VAFfilt, df_mut_annot_SNPfilt, "SNP_filter_pass_FALSE")
+```
+
+```{r hypermutator filtering}
+df_mut_annot_VAFfilt_nonsyonymous <- df_mut_annot_SNPfilt %>% 
+  filter(vep_Variant_Classification != "Silent")
+record_drops(df_mut_annot_SNPfilt, df_mut_annot_VAFfilt_nonsyonymous, "silent_excluded")
+
+hypercases <- df_mut_annot_VAFfilt_nonsyonymous %>% 
+  group_by(Tumor_Sample_Barcode) %>%
+  mutate(num_mut = n()) %>%
+  ungroup() %>% 
+  filter(num_mut >= 70) %>%
+  pull(Tumor_Sample_Barcode) %>%
+  unique()
+length(hypercases)
+
+df_mut_annot_VAFfilt_nosyn_nohyper <- df_mut_annot_VAFfilt_nonsyonymous %>% 
+  filter(!(Tumor_Sample_Barcode %in% hypercases))
+record_drops(df_mut_annot_VAFfilt_nonsyonymous, df_mut_annot_VAFfilt_nosyn_nohyper,
+             "hypermutator_case_nohyper_only")
+```
+
+```{r read in merged data, warning=TRUE, message=FALSE}
+merged_data <- read_csv("result/table/data_preparation/merged/merged_patient_data3.csv", na = "", guess_max = 50000)
+
+df_mut_num <- df_mut_annot_VAFfilt_nonsyonymous %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  dplyr::rename(mut_num_filtered = n)
+
+tmp <- df_mut_num %>% 
+  filter(mut_num_filtered >= 70) %>% 
+  nrow()
+print(tmp)
+if(tmp != length(hypercases)){
+  stop()
+}
+
+merged_data2 <- merged_data %>% 
+  left_join(df_mut_num) %>% 
+  mutate(hypermutator = if_else(mut_num_filtered >= 70, TRUE, FALSE))
+merged_data2
+```
+
+```{r save}
+merged_data2 %>% 
+  write_excel_csv("result/table/data_preparation/merged/merged_patient_data4.csv", na = "")
+
+df_mut_annot_VAFfilt_nonsyonymous %>% 
+  write_tsv(str_glue("{outdir}/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz"))
+
+df_mut_annot_VAFfilt_nosyn_nohyper %>% 
+  write_tsv(str_glue("{outdir}/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.nohyper.tsv.gz"))
+```
+
+```{r save drop log}
+drop_reason_levels <- c(
+  "join_annovar_vep",
+  "REF_MISMATCH",
+  "N_masked_allele",
+  "variant_classification_excluded",
+  "VAF_lt_0.05",
+  "SNP_filter_pass_FALSE",
+  "silent_excluded",
+  "hypermutator_case_nohyper_only"
+)
+
+df_drop_log <- bind_rows(drop_log) %>% 
+  mutate(drop_reason = factor(drop_reason, levels = drop_reason_levels)) %>% 
+  arrange(drop_reason, Chrom, Pos, Tumor_Sample_Barcode)
+
+stopifnot(!anyNA(df_drop_log$drop_reason))
+
+df_drop_log %>% 
+  count(drop_reason, .drop = FALSE) %>% 
+  print(n = Inf)
+
+n_drop_main <- df_drop_log %>% 
+  filter(drop_reason != "hypermutator_case_nohyper_only") %>% 
+  nrow()
+message("入力 ", n_mut_input, " 行 - 除外 ", n_drop_main, " 行 = ",
+        nrow(df_mut_annot_VAFfilt_nonsyonymous), " 行")
+stopifnot(n_mut_input - n_drop_main == nrow(df_mut_annot_VAFfilt_nonsyonymous))
+stopifnot(nrow(df_mut_annot_VAFfilt_nonsyonymous) -
+            sum(df_drop_log$drop_reason == "hypermutator_case_nohyper_only") ==
+            nrow(df_mut_annot_VAFfilt_nosyn_nohyper))
+
+df_drop_log %>% 
+  count(Gene, drop_reason) %>% 
+  group_by(Gene) %>% 
+  mutate(total = sum(n)) %>% 
+  ungroup() %>% 
+  arrange(-total, Gene, drop_reason) %>% 
+  slice_head(n = 40) %>% 
+  print(n = Inf)
+
+df_drop_log %>% 
+  write_csv(str_glue("{outdir}/dropped_mutations_with_reason.csv"), na = "")
+```
+
+```{r comparison_patient_data, eval=FALSE}
+tmp_merged_data <- read_csv("../v7/result/1_data_preparation/C_CAT_tissue/merged/merged_patient_data3.csv", na = "", guess_max = 50000)
+nrow(merged_data2)
+nrow(tmp_merged_data)
+
+tmp_df_mut_annot_VAFfilt_nonsyonymous <- read_tsv(str_glue("../v7/result/1_data_preparation/C_CAT_tissue/filtering/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz"))
+nrow(df_mut_annot_VAFfilt_nonsyonymous)
+nrow(tmp_df_mut_annot_VAFfilt_nonsyonymous)
+
+df_mut_annot
+```
+
+```{r comparison_mutation, eval=FALSE}
+df_mut_annot_VAFfilt_nonsyonymous <- df_mut_annot_VAFfilt_nonsyonymous %>% 
+  mutate(MUTKEY2 = str_c(Tumor_Sample_Barcode, MUTKEY))
+tmp_df_mut_annot_VAFfilt_nonsyonymous <- tmp_df_mut_annot_VAFfilt_nonsyonymous %>% 
+  mutate(MUTKEY2 = str_c(Tumor_Sample_Barcode, MUTKEY))
+
+df_mut_annot_VAFfilt_nonsyonymous %>% 
+  filter(!(MUTKEY2 %in% tmp_df_mut_annot_VAFfilt_nonsyonymous$MUTKEY2))
+
+tmp_df_mut_annot_VAFfilt_nonsyonymous %>% 
+  filter(!(MUTKEY2 %in% df_mut_annot_VAFfilt_nonsyonymous$MUTKEY2)) %>% 
+  count(Tumor_Sample_Barcode, sort = TRUE)
+tmp_df_mut_annot_VAFfilt_nonsyonymous %>% 
+  filter(!(MUTKEY2 %in% df_mut_annot_VAFfilt_nonsyonymous$MUTKEY2)) %>% 
+  count(MUTKEY, sort = TRUE)
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

@@ -1,0 +1,222 @@
+---
+title: "Campbell NSCLC Sample sheet"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(cowplot)
+theme_set(theme_cowplot())
+```
+
+```{r source}
+source("R/utils.R")
+source("R/validation_functions.R")
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/data_preparation/Campbell_NSCLC")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in sample data}
+df_patient <- read_tsv("ref/cbioportal/nsclc_tcga_broad_2016/data_clinical_patient.txt", comment = "#") %>% 
+    dplyr::rename(Patient_Barcode = "PATIENT_ID") %>% 
+    mutate(SMOKING_HISTORY = str_trim(SMOKING_HISTORY)) %>% 
+    mutate(smoking_status_2groups = case_when(
+        SMOKING_HISTORY %in% c("Current Reformed Smoker For < Or = 15 Years",
+                               "Current Reformed Smoker For > 15 Years",
+                               "Current Reformed Smoker, Duration Not Specified",
+                               "Current Smoker") ~ "Ever",
+        SMOKING_HISTORY == "Lifelong Non-Smoker" ~ "Never",
+        TRUE ~ NA_character_
+    )) %>% 
+    filter(is.na(AGE) | AGE >= 20)
+df_patient
+
+df_sample <- read_tsv("ref/cbioportal/nsclc_tcga_broad_2016/data_clinical_sample.txt", comment = "#") %>% 
+    dplyr::rename(Patient_Barcode = "PATIENT_ID",
+                  Tumor_Sample_Barcode = "SAMPLE_ID")
+df_sample
+```
+
+```{r check}
+df_sample %>% 
+  count(Patient_Barcode) %>% 
+  filter(n >= 2)
+
+df_patient %>% 
+  left_join(df_sample, by = "Patient_Barcode") %>% 
+  filter(is.na(TMB_NONSYNONYMOUS))
+
+df_patient %>% 
+  left_join(df_sample, by = "Patient_Barcode") %>% 
+  filter(TMB_NONSYNONYMOUS == 0)
+```
+
+```{r mut, sv}
+original_df_mut <- read_tsv("ref/cbioportal/nsclc_tcga_broad_2016/data_mutations.txt", comment = "#") 
+original_df_sv  <- read_tsv("ref/cbioportal/nsclc_tcga_broad_2016/data_sv.txt")
+
+df_mut_num <- original_df_mut %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  dplyr::rename(original_mut_num = n)
+df_sv_num <- original_df_sv %>% 
+  count(Sample_Id) %>% 
+  dplyr::rename(Tumor_Sample_Barcode = Sample_Id,
+                original_sv_num = n)
+```
+
+```{r RNAseq availability}
+df_rnaseq_avail <- readxl::read_excel(
+    "ref/Campbell_NatGenet_2016/41588_2016_BFng3564_MOESM294_ESM.xlsx",
+    sheet = "Table_S2-Patient_Table", skip = 2,
+    na = c("", "NA")
+  ) %>%
+  mutate(Patient_Barcode = if_else(
+    str_detect(Individual_ID, "TCGA-"),
+    str_extract(Individual_ID, "TCGA-[A-Za-z0-9]+-[A-Za-z0-9]+"),
+    Individual_ID
+  )) %>%
+  mutate(CGHub_Tumor_barcode_RNA = na_if(str_trim(CGHub_Tumor_barcode_RNA), "NA"),
+         RNAseq_avail = !is.na(CGHub_Tumor_barcode_RNA) &
+           nzchar(CGHub_Tumor_barcode_RNA)) %>%
+  dplyr::select(Patient_Barcode, RNAseq_avail)
+
+stopifnot(!anyDuplicated(df_rnaseq_avail$Patient_Barcode))
+setdiff(df_patient$Patient_Barcode, df_rnaseq_avail$Patient_Barcode)
+```
+
+```{r left join}
+df_samplesheet <- df_patient %>% 
+  left_join(df_sample, by = "Patient_Barcode") %>% 
+  left_join(df_mut_num, by = "Tumor_Sample_Barcode") %>% 
+  left_join(df_sv_num, by = "Tumor_Sample_Barcode") %>% 
+  left_join(df_rnaseq_avail, by = "Patient_Barcode")
+
+df_samplesheet %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode, TMB_NONSYNONYMOUS, original_mut_num, original_sv_num) %>% 
+  filter(is.na(original_mut_num) & is.na(original_sv_num))
+  
+df_samplesheet %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode, TMB_NONSYNONYMOUS, original_mut_num, original_sv_num) %>% 
+  filter(is.na(TMB_NONSYNONYMOUS))
+```
+
+```{r read in mutation data}
+df_mut <- read_tsv("result/table/data_preparation/Campbell_NSCLC/all_mutations_GRCh38.VEPannovar.nonSNP.VAFfiltered.silentexcluded.tsv.gz") %>% 
+  mutate(Patient_Barcode = str_sub(Tumor_Sample_Barcode, 1, 12))
+df_mut
+
+df_mut %>% 
+  count(vep_Variant_Classification)
+```
+
+```{r add mutation number per sample}
+df_mut %>% 
+  filter(!Tumor_Sample_Barcode %in% df_samplesheet$Tumor_Sample_Barcode) %>% 
+  count(Tumor_Sample_Barcode)
+
+df_mut_num2 <- df_mut %>% 
+  count(Tumor_Sample_Barcode) %>% 
+  dplyr::rename(mut_num_filtered = n)
+
+df_samplesheet2 <- df_samplesheet %>% 
+  left_join(df_mut_num2) %>%
+  mutate(mut_num_filtered = replace_na(mut_num_filtered, 0))
+```
+
+```{r CNA driver status}
+df_cna_full_campbell <- read_tsv("ref/cbioportal/nsclc_tcga_broad_2016/data_cna.txt", show_col_types = FALSE)
+
+GetCnaPositiveSamples <- function(gene, target_value) {
+  df_cna_full_campbell %>% 
+    filter(Hugo_Symbol == gene) %>% 
+    dplyr::select(-Hugo_Symbol, -Entrez_Gene_Id) %>% 
+    pivot_longer(everything(), names_to = "Tumor_Sample_Barcode", values_to = "cna_value") %>% 
+    filter(cna_value == target_value) %>% 
+    pull(Tumor_Sample_Barcode)
+}
+
+df_samplesheet3 <- df_samplesheet2 %>% 
+  mutate(SOX2amp = Tumor_Sample_Barcode %in% GetCnaPositiveSamples("SOX2", 2),
+         STK11del = Tumor_Sample_Barcode %in% GetCnaPositiveSamples("STK11", -2),
+         CDK4amp = Tumor_Sample_Barcode %in% GetCnaPositiveSamples("CDK4", 2),
+         EGFRamp = Tumor_Sample_Barcode %in% GetCnaPositiveSamples("EGFR", 2),
+         MDM2amp = Tumor_Sample_Barcode %in% GetCnaPositiveSamples("MDM2", 2))
+```
+
+```{r mutation driver status}
+genes_mut_Campbell <- GetSignificantMutationGenes(c("LUAD", "LUSC"))
+df_samplesheet3b <- AddMutationStatusColumns(df_samplesheet3, genes_mut_Campbell, df_mut)
+```
+
+```{r fusion driver status}
+genes_fusion_Campbell <- GetSignificantFusionGenes("LUAD")
+df_campbell_s21 <- readxl::read_excel("ref/Campbell_NatGenet_2016/41588_2016_BFng3564_MOESM294_ESM.xlsx",
+                                       sheet = "Table_S21-Fusions", skip = 2)
+df_samplesheet3c <- AddFusionStatusColumns(df_samplesheet3b, genes_fusion_Campbell, df_campbell_s21)
+```
+
+```{r save}
+df_samplesheet4 <- df_samplesheet3c %>% 
+  mutate(WES_avail = if_else(is.na(TMB_NONSYNONYMOUS), FALSE, TRUE)) %>%
+  mutate(hypermutator = if_else(mut_num_filtered >= 2500, TRUE, FALSE))
+
+df_samplesheet4 %>% 
+  write_tsv(str_glue("{outdir_table}/Campbell_NSCLC_samplesheet_full.txt"))
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, RNAseq_avail, hypermutator,
+         smoking_status_2groups,
+         matches("_mut$|_fusion$|amp$|del$")) %>% 
+  write_tsv(str_glue("{outdir_table}/Campbell_NSCLC_samplesheet_selected.txt"))
+```
+
+```{r case number}
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, hypermutator,
+         smoking_status_2groups,
+         matches("_mut$|_fusion$|amp$|del$")) %>% 
+  filter(WES_avail == TRUE) %>% 
+  filter(hypermutator == FALSE) %>% 
+  count(smoking_status_2groups)
+
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, hypermutator,
+         smoking_status_2groups,
+         matches("_mut$|_fusion$|amp$|del$")) %>% 
+  filter(WES_avail == TRUE) %>% 
+  filter(hypermutator == FALSE) %>%
+  count(smoking_status_2groups)
+
+df_samplesheet4 %>% 
+  select(Patient_Barcode, Tumor_Sample_Barcode,
+         AGE, SEX,
+         WES_avail, hypermutator,
+         smoking_status_2groups,
+         matches("_mut$|_fusion$|amp$|del$")) %>% 
+  filter(WES_avail == FALSE)
+```
+
+```{r save_filtered_patient_data}
+df_samplesheet4 %>%
+    filter(WES_avail == TRUE, hypermutator == FALSE,
+           smoking_status_2groups %in% c("Never", "Ever")) %>%
+    write_csv(str_glue("{outdir_table}/merged_patient_data_after_filterings.csv"), na = "NA")
+```
+
+```{r sessioninfo}
+sessionInfo()
+```

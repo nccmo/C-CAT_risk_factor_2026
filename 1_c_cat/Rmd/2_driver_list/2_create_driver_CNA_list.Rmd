@@ -1,0 +1,330 @@
+---
+title: "Driver CNA list"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file())
+knitr::opts_chunk$set(root.dir = rprojroot::find_rstudio_root_file())
+```
+
+```{r library, message=FALSE, warning=TRUE}
+library(tidyverse)
+library(readxl)
+```
+
+```{r make directory}
+outdir_table <- str_glue("result/table/driver_list")
+dir.create(outdir_table, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r read in patient data}
+patient_data <- read_csv("result/table/data_preparation/merged/merged_patient_data_after_filterings.csv", na = "") %>% 
+  filter(major_gt300 != "NA") %>% 
+  dplyr::rename(cancertype_CCAT = major_gt300)
+
+all_cancertypes <- sort(unique(patient_data$cancertype_CCAT))
+print("Number of cancer types")
+length(all_cancertypes)
+```
+
+```{r modify patient data}
+df_sample_cancertype <- patient_data %>% 
+  select(Tumor_Sample_Barcode, cancertype_CCAT)
+df_sample_cancertype
+```
+
+```{r CNA arm level}
+df_centromere_boundaries <- read_tsv("data/centromere_boundaries.tsv")
+df_cna_input <- read_csv("result/table/data_preparation/merged/merged_CNV_data.csv", na = c("", "NA", ".")) %>%
+    mutate(CNA_type = case_when(
+      Alt == "Amplification" ~ str_glue("{Gene} amp"),
+      Alt == "Deletion" ~ str_glue("{Gene} del")
+    ))
+
+df_cna_annotated <- df_cna_input %>%
+  filter(Tumor_Sample_Barcode %in% patient_data$Tumor_Sample_Barcode) %>%
+  select(Tumor_Sample_Barcode, CNA_type, Chrom, Pos) %>% 
+  left_join(df_sample_cancertype, by = "Tumor_Sample_Barcode") %>%
+  left_join(df_centromere_boundaries, by = c("Chrom" = "Chrom")) %>% 
+  mutate(arm0 = case_when(
+    Pos < boundary ~ "p",
+    Pos >= boundary ~ "q"
+  )) %>% 
+  mutate(arm = str_glue("{Chrom}{arm0}")) %>%
+  dplyr::select(Tumor_Sample_Barcode, cancertype_CCAT, CNA_type, arm) %>% 
+  distinct()
+print(df_cna_annotated)
+
+df_cna_type_arm_map <- df_cna_annotated %>% 
+  dplyr::select(CNA_type, arm) %>%
+  distinct() %>% 
+  mutate(CNA_type = as.character(CNA_type), 
+         arm = as.character(arm))
+print(df_cna_type_arm_map)
+
+df_cna_type_arm_map %>% 
+  count(CNA_type) %>% 
+  filter(n >= 2)
+
+df_cna_type_arm_map <- df_cna_type_arm_map %>% 
+  filter(CNA_type != "ARAF amp" | arm != "13q") %>% 
+  filter(CNA_type != "PIK3CB amp" | arm != "1q")
+```
+
+```{r read in driver CNA candidate}
+driver_cna_candidate_xlsx  <- "data/driver_candidates/CNA_driver_list_final_20261015.xlsx"
+driver_cna_candidate_sheet <- "3_v7形式_投入用"
+
+hgnc_symbol_updates <- c(
+  "PARK2"   = "PRKN",
+  "MYCL1"   = "MYCL",
+  "WHSC1L1" = "NSD3"
+)
+
+df_driver_cna_candidate_input <- read_xlsx(driver_cna_candidate_xlsx, sheet = driver_cna_candidate_sheet)
+
+if (ncol(df_driver_cna_candidate_input) != 4 ||
+    !all(c("cancertype", "refs", "CNA_type") %in% names(df_driver_cna_candidate_input))) {
+  print(names(df_driver_cna_candidate_input))
+  stop(str_glue(
+    "{driver_cna_candidate_xlsx} のシート '{driver_cna_candidate_sheet}' の列構成が ",
+    "想定 (cancertype / refs / CNA_type / 件数) と違う"
+  ))
+}
+names(df_driver_cna_candidate_input)[4] <- "n_entries_expected"
+
+df_driver_cna_candidates_raw <- df_driver_cna_candidate_input %>% 
+  separate_rows(CNA_type, sep = "; ") %>% 
+  mutate(CNA_type = str_trim(CNA_type)) %>% 
+  filter(CNA_type != "") %>% 
+  mutate(
+    cna_gene  = str_remove(CNA_type, " (amp|del)$"), 
+    cna_class = str_extract(CNA_type, "(amp|del)$")
+  )
+
+df_entry_count_check <- df_driver_cna_candidates_raw %>% 
+  count(cancertype, n_entries_expected, name = "n_entries_actual") %>% 
+  filter(n_entries_actual != n_entries_expected)
+if (nrow(df_entry_count_check) > 0) {
+  print(df_entry_count_check)
+  stop("セミコロン分割後のエントリ数が xlsx の件数列と一致しない癌種がある")
+}
+print(str_glue(
+  "driver CNA 候補: {nrow(df_driver_cna_candidates_raw)} 件 / ",
+  "{n_distinct(df_driver_cna_candidates_raw$cancertype)} 癌種 ",
+  "(出典: {driver_cna_candidate_xlsx} シート '{driver_cna_candidate_sheet}')"
+))
+
+df_malformed_cna_types <- df_driver_cna_candidates_raw %>% 
+  filter(is.na(cna_class))
+if (nrow(df_malformed_cna_types) > 0) {
+  print(df_malformed_cna_types)
+  stop("CNA_type が '<遺伝子> amp' / '<遺伝子> del' 形式でない行がある")
+}
+
+df_driver_cna_candidates <- df_driver_cna_candidates_raw %>% 
+  mutate(cna_gene = dplyr::coalesce(unname(hgnc_symbol_updates[cna_gene]), cna_gene)) %>% 
+  mutate(CNA_type = str_c(cna_gene, " ", cna_class)) %>% 
+  dplyr::select(cancertype, refs, CNA_type, cna_gene)
+
+print("Old HGNC symbols normalized in the CNA driver candidate list")
+tibble(
+  old_symbol = names(hgnc_symbol_updates), 
+  new_symbol = unname(hgnc_symbol_updates)
+) %>% 
+  mutate(n_entries = map_int(old_symbol, ~ sum(df_driver_cna_candidates_raw$cna_gene == .x))) %>% 
+  print()
+
+cancertypes_in_xlsx <- sort(unique(df_driver_cna_candidates$cancertype))
+
+unknown_cancertypes <- setdiff(cancertypes_in_xlsx, all_cancertypes)
+if (length(unknown_cancertypes) > 0) {
+  stop(str_glue(
+    "{driver_cna_candidate_xlsx} の cancertype がデータに存在しない: ",
+    "{str_c(unknown_cancertypes, collapse = ', ')}"
+  ))
+}
+
+cancertypes_intentionally_excluded <- c("WDTC")
+
+missing_cancertypes <- setdiff(
+  setdiff(all_cancertypes, cancertypes_in_xlsx),
+  cancertypes_intentionally_excluded
+)
+if (length(missing_cancertypes) > 0) {
+  stop(str_glue(
+    "{driver_cna_candidate_xlsx} に行が無い癌種がある: ",
+    "{str_c(missing_cancertypes, collapse = ', ')}。",
+    "行を追加するか、意図的な除外なら cancertypes_intentionally_excluded に明記すること"
+  ))
+}
+
+print(str_glue(
+  "CNA 解析の対象: {length(cancertypes_in_xlsx)} 癌種 ",
+  "(意図的に除外: {str_c(cancertypes_intentionally_excluded, collapse = ', ')})"
+))
+
+genes_in_cnv_data <- unique(df_cna_input$Gene)
+genes_not_in_cnv_data <- sort(setdiff(unique(df_driver_cna_candidates$cna_gene), genes_in_cnv_data))
+print(str_glue(
+  "候補 {length(unique(df_driver_cna_candidates$cna_gene))} 遺伝子のうち ", 
+  "CNV データに存在しないもの: {length(genes_not_in_cnv_data)} 件 ", 
+  "(大半はパネル外ないし CNA 事象 0 件。旧シンボルが混ざっていないか確認すること)"
+))
+print(genes_not_in_cnv_data)
+
+df_driver_cna_candidate_summary <- df_driver_cna_candidates %>% 
+  inner_join(df_cna_annotated, by = c("cancertype" = "cancertype_CCAT", "CNA_type" = "CNA_type")) %>% 
+  dplyr::select(cancertype, refs, CNA_type, arm) %>%
+  distinct() %>% 
+  mutate(CNA_type = as.character(CNA_type))
+print(df_driver_cna_candidate_summary)
+
+df_driver_cna_candidate_summary %>% 
+  filter(CNA_type == "ARAF amp")
+df_driver_cna_candidate_summary %>% 
+  filter(CNA_type == "PIK3CB amp")
+```
+
+```{r build CNA reference pmid map}
+driver_cna_source_sheet <- "1_確定driverCNA_全"
+
+df_driver_cna_source <- read_xlsx(driver_cna_candidate_xlsx, sheet = driver_cna_source_sheet)
+if (ncol(df_driver_cna_source) < 8) {
+  print(names(df_driver_cna_source))
+  stop(str_glue(
+    "{driver_cna_candidate_xlsx} のシート '{driver_cna_source_sheet}' の列数が想定 (25 列) より少ない"
+  ))
+}
+
+df_cna_reference_pmid <- df_driver_cna_source %>% 
+  dplyr::select(cancertype = 1, reference = 2, CNA_type = 8) %>% 
+  mutate(across(everything(), ~ str_trim(as.character(.x)))) %>% 
+  filter(!is.na(cancertype), cancertype != "", !is.na(CNA_type), CNA_type != "") %>% 
+  mutate(
+    cna_gene  = str_remove(CNA_type, " (amp|del)$"),
+    cna_class = str_extract(CNA_type, "(amp|del)$")
+  ) %>% 
+  mutate(cna_gene = dplyr::coalesce(unname(hgnc_symbol_updates[cna_gene]), cna_gene)) %>% 
+  transmute(
+    cancertype,
+    gene = cna_gene,
+    type_of_CNA = if_else(cna_class == "amp", "Amp", "Del"),
+    reference
+  ) %>% 
+  distinct() %>% 
+  arrange(cancertype, gene, type_of_CNA)
+
+if (any(is.na(df_cna_reference_pmid$type_of_CNA))) {
+  print(filter(df_cna_reference_pmid, is.na(type_of_CNA)))
+  stop(str_glue("シート '{driver_cna_source_sheet}' の CNA_type が '<遺伝子> amp' / '<遺伝子> del' 形式でない"))
+}
+
+df_pmid_missing <- df_cna_reference_pmid %>% 
+  filter(is.na(reference) | reference == "" | reference == "NA")
+if (nrow(df_pmid_missing) > 0) {
+  print(df_pmid_missing, n = Inf)
+  stop(str_glue("シート '{driver_cna_source_sheet}' に文献PMID が空の行がある"))
+}
+
+df_pmid_conflict <- df_cna_reference_pmid %>% 
+  count(cancertype, gene, type_of_CNA, name = "n_pmid") %>% 
+  filter(n_pmid > 1)
+if (nrow(df_pmid_conflict) > 0) {
+  print(df_pmid_conflict, n = Inf)
+  stop("同一の cancertype / gene / type_of_CNA に複数の文献PMID が割り当てられている")
+}
+
+df_pmid_uncovered <- df_driver_cna_candidates %>% 
+  transmute(
+    cancertype,
+    gene = cna_gene,
+    type_of_CNA = if_else(str_detect(CNA_type, "amp$"), "Amp", "Del")
+  ) %>% 
+  distinct() %>% 
+  anti_join(df_cna_reference_pmid, by = c("cancertype", "gene", "type_of_CNA"))
+if (nrow(df_pmid_uncovered) > 0) {
+  print(df_pmid_uncovered, n = Inf)
+  stop(str_glue(
+    "シート '{driver_cna_candidate_sheet}' の候補に対応する文献PMID が ",
+    "シート '{driver_cna_source_sheet}' に無い"
+  ))
+}
+
+print(str_glue(
+  "CNA reference PMID 対応表: {nrow(df_cna_reference_pmid)} 件 / ",
+  "{n_distinct(df_cna_reference_pmid$cancertype)} 癌種 ",
+  "(出典: {driver_cna_candidate_xlsx} シート '{driver_cna_source_sheet}')"
+))
+
+df_cna_reference_pmid %>% 
+  write_tsv(str_glue("{outdir_table}/tableS3_CNA_reference_pmid.tsv"))
+```
+
+```{r calculate alteration freq}
+for (i in seq_len(nrow(df_driver_cna_candidate_summary))) {
+  current_cancertype <- df_driver_cna_candidate_summary$cancertype[i]
+  current_cna_type <- df_driver_cna_candidate_summary$CNA_type[i]
+  
+  df_current_cancertype_samples <- patient_data %>% 
+    filter(cancertype_CCAT == current_cancertype)
+  n_total_samples_current <- nrow(df_current_cancertype_samples)
+  df_driver_cna_candidate_summary[i, "total_sample"] <- n_total_samples_current
+  
+  df_current_cna_samples <- df_cna_annotated %>% 
+    filter(cancertype_CCAT == current_cancertype, 
+           CNA_type == current_cna_type) %>% 
+    unique()
+  
+  n_altered_samples_current <- n_distinct(df_current_cna_samples$Tumor_Sample_Barcode)
+  df_driver_cna_candidate_summary[i, "alt_num"] <- n_altered_samples_current
+}
+df_driver_cna_candidate_summary <- df_driver_cna_candidate_summary %>% 
+  mutate(frac_mut = alt_num / total_sample)
+
+print(df_driver_cna_candidate_summary)
+```
+
+```{r filter alteration freq}
+min_frac_alt_driver_cna <- 0.01
+min_alt_num_driver_cna  <- 10
+
+df_driver_cna_candidate_summary <- df_driver_cna_candidate_summary %>%
+  mutate(is_driverCNA = frac_mut >= min_frac_alt_driver_cna &
+           alt_num >= min_alt_num_driver_cna)
+table(df_driver_cna_candidate_summary$is_driverCNA)
+
+df_driver_cna_dropped_by_min_cases <- df_driver_cna_candidate_summary %>%
+  filter(frac_mut >= min_frac_alt_driver_cna,
+         alt_num < min_alt_num_driver_cna) %>%
+  arrange(cancertype, CNA_type)
+print(str_glue(
+  "Dropped by alt_num >= {min_alt_num_driver_cna}: ",
+  "{nrow(df_driver_cna_dropped_by_min_cases)} cancertype x CNA_type pairs"
+))
+print(df_driver_cna_dropped_by_min_cases, n = Inf)
+
+df_driver_cna_candidate_summary %>%
+  filter(cancertype == "GAC") %>% 
+  filter(is_driverCNA == TRUE) %>%
+  pull(CNA_type)
+
+df_driver_cna_list <- df_driver_cna_candidate_summary %>%
+  filter(is_driverCNA == TRUE) 
+length(unique(df_driver_cna_list$CNA_type))
+length(unique(df_driver_cna_list$cancertype))
+```
+
+```{r save}
+df_driver_cna_candidate_summary %>% 
+  write_tsv(str_glue("{outdir_table}/driver_CNA_summary.tsv"))
+df_driver_cna_list %>%
+  select(cancertype, refs, CNA_type, arm) %>% 
+  write_tsv(str_glue("{outdir_table}/driver_CNA_genes.tsv"))
+```
+
+```{r sessioninfo}
+sessionInfo()
+```
